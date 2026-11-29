@@ -65,7 +65,7 @@ Choose the **Desktop** frontend and **Auto** decoder. No codec environment
 variables are required. Auto prefers hardware HEVC 4:4:4, then hardware
 HEVC 4:2:0, then H.264. The browser frontend continues to use H.264.
 
-The 4:2:0 check decodes a packaged 64x64 IDR through the platform hardware
+The 4:2:0 check decodes a packaged 160x160 IDR through the platform hardware
 backends with software fallback disabled. A produced frame confirms basic
 hardware decoding, even if PyAV downloads it into NV12. The result is cached
 for the process lifetime. The sample is documented in

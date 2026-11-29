@@ -1,7 +1,8 @@
 # HEVC hardware probe frames
 
 These small Annex-B streams are generated test inputs, not configuration values.
-Each contains VPS, SPS, PPS and a single 64x64 8-bit IDR picture:
+Each contains VPS, SPS, PPS and a single 160x160 8-bit IDR picture. The
+dimensions meet NVDEC's 144x144 minimum while keeping the probe inexpensive.
 
 - `hevc444-idr.hevc`: HEVC 4:4:4, generated with libx265 from a YUV444P frame.
 - `hevc420-idr.hevc`: HEVC 4:2:0, generated with libx265 from a black YUV420P

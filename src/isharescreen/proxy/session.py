@@ -4597,8 +4597,12 @@ class Session:
                 if into:
                     return
                 continue
-            except OSError:
-                return
+            except OSError as exc:
+                # Winsock can report an ICMP port-unreachable from an earlier
+                # UDP punch on recvfrom, even after the peer starts streaming.
+                if getattr(exc, "winerror", None) == 10054:
+                    continue
+                raise
             into.append(pkt)
         sock.settimeout(_UDP_RECV_TIMEOUT_S)
 

@@ -1,8 +1,10 @@
 # Windows one-file build
 
-Build on Windows x64 with Python 3.12 or newer. The build machine needs an
-internet connection for the first dependency installation; the resulting app
-does not need Python installed on the viewing machine.
+Build on Windows x64 with Python 3.12 or newer, `uv`, and the .NET 6 SDK or
+newer. The build machine needs an internet connection for the first dependency
+installation; the resulting app does not need Python installed on the viewing
+machine. From the repository root, `make` syncs the uv environment, builds the
+Python distribution, and creates the MSI in `dist\iShareScreen.msi`.
 
 ```powershell
 py -3.12 -m venv .venv
@@ -27,7 +29,7 @@ available for that architecture.
 
 ## MSI installer
 
-Install the .NET 6 SDK or newer, then run the MSI packager from PowerShell:
+To build only the MSI from PowerShell:
 
 ```powershell
 .\packaging\windows\build-msi.ps1

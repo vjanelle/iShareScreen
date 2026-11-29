@@ -15,7 +15,8 @@ import sys
 
 log = logging.getLogger(__name__)
 
-# Tiny self-contained IDRs; see samples/README.md for their purpose and format.
+# Self-contained IDRs at 160x160; NVDEC rejects HEVC frames smaller than
+# 144x144. See samples/README.md for their purpose and format.
 _HEVC444_SAMPLE = files(__package__).joinpath("samples/hevc444-idr.hevc").read_bytes()
 _HEVC420_SAMPLE = files(__package__).joinpath("samples/hevc420-idr.hevc").read_bytes()
 
@@ -23,7 +24,10 @@ _HEVC420_SAMPLE = files(__package__).joinpath("samples/hevc420-idr.hevc").read_b
 # decoder's own list in hevc.py so the probe tests what production would use.
 _PROBE_HWACCELS: dict[str, tuple[str, ...]] = {
     "darwin": ("videotoolbox",),
-    "win32": ("d3d11va", "d3d12va"),
+    # NVDEC handles HEVC 4:4:4 on NVIDIA GPUs and avoids the D3D11VA
+    # range-extension path. Prefer it where available; FFmpeg may fall
+    # through to the other Windows backends when CUDA is unavailable.
+    "win32": ("cuda", "d3d11va", "d3d12va"),
     "*": ("vaapi", "cuda", "vulkan"),
 }
 

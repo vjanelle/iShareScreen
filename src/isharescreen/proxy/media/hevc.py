@@ -127,7 +127,9 @@ _PTS_MAP_PRUNE_KEEP = 2000
 # the macOS box is a faithful test bed for the platforms that matter.
 _PLATFORM_HWACCELS: dict[str, tuple[str, ...]] = {
     "darwin": (),
-    "win32": ("d3d11va", "d3d12va"),
+    # NVIDIA's NVDEC supports HEVC RExt 4:4:4; D3D11VA can fail to bind
+    # that profile on current NVIDIA drivers. Try CUDA first when available.
+    "win32": ("cuda", "d3d11va", "d3d12va"),
     "*": ("vaapi", "cuda", "vulkan"),
 }
 

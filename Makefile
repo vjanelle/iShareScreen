@@ -1,7 +1,10 @@
 UV ?= uv
 PREFIX ?= $(HOME)/.local
 
-.PHONY: help setup install test dist appimage msi check-appimage-deps
+.PHONY: all help setup install test dist appimage msi check-appimage-deps
+
+# `make` prepares the environment and builds the native installer for this OS.
+all: dist
 
 APPIMAGE_APT_PACKAGES = build-essential pkg-config libdbus-1-dev libglib2.0-dev \
 	libportaudio2 curl libxcb-cursor0 libxcb-icccm4 libxcb-keysyms1 \
@@ -9,18 +12,23 @@ APPIMAGE_APT_PACKAGES = build-essential pkg-config libdbus-1-dev libglib2.0-dev 
 	libegl1 libgl1 libfontconfig1 libwayland-client0 libwayland-cursor0 \
 	libwayland-egl1 libxkbcommon0
 
+ifeq ($(OS),Windows_NT)
+SETUP_EXTRAS = --extra windows-build
+endif
+
 help:
 	@printf '%s\n' \
-		'make setup     Sync the uv environment with test dependencies' \
+		'make           Set up the uv environment and build the native package' \
+		'make setup     Sync the uv environment with build and test dependencies' \
 		'make install   Build and install the AppImage to $(PREFIX)/bin' \
 		'make test      Run the test suite' \
 		'make dist      Build Python distributions and the native platform package' \
 		'make appimage  Build the Linux AppImage' \
 		'make msi       Build the Windows EXE and MSI' \
-		'Run make setup first; see README.md for AppImage build dependencies'
+		'See README.md for AppImage build dependencies and packaging/windows/README.md for MSI requirements'
 
 setup:
-	$(UV) sync --extra test
+	$(UV) sync --extra test $(SETUP_EXTRAS)
 
 install: appimage
 	@version=$$($(UV) run --no-sync python -c 'from isharescreen import __version__; print(__version__)'); \
@@ -34,11 +42,11 @@ test:
 	QT_QPA_PLATFORM=$${QT_QPA_PLATFORM:-offscreen} $(UV) run --no-sync python -m pytest
 
 ifeq ($(OS),Windows_NT)
-dist:
+dist: setup
 else ifeq ($(shell uname -s),Linux)
-dist: check-appimage-deps
+dist: setup check-appimage-deps
 else
-dist:
+dist: setup
 endif
 	$(UV) build
 ifeq ($(OS),Windows_NT)
