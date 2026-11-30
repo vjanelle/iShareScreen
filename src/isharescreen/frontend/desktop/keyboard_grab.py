@@ -8,9 +8,7 @@ focus-out. iss wires this into glfwSetWindowFocusCallback in app.py.
 Implementations:
   X11      XGrabKeyboard via ctypes->libX11 (TigerVNC pattern)
   Win32    SetWindowsHookEx(WH_KEYBOARD_LL) via ctypes->user32
-  Wayland  unimplemented; would need pywayland +
-           zwp_keyboard_shortcuts_inhibit_v1. Falls through to no-op
-           with a warning. Use an X11 session for full grab on Linux.
+  Wayland  zwp_keyboard_shortcuts_inhibit_v1 on GLFW's surface/seat
 
 Enabled by default while the viewer has focus; opt out with
 ISS_GRAB_KEYBOARD=0. The Win32 hook self-gates on a foreground-window
@@ -49,8 +47,8 @@ def make_grab(glfw_window, key_sender=None) -> KeyboardGrab:
     shortcuts). The X11 backend doesn't need it — XGrabKeyboard routes
     every key including Win+combos through GLFW's normal callback.
 
-    Returns a no-op on platforms we don't support (Mac, Linux/Wayland)
-    so callers can treat the result uniformly."""
+    Returns a no-op on unsupported platforms or compositors without shortcut
+    inhibition, so callers can treat the result uniformly."""
     if sys.platform == "win32":
         if key_sender is None:
             return _NoopGrab("Win32 keyboard grab needs a key_sender callable")
@@ -70,9 +68,13 @@ def make_grab(glfw_window, key_sender=None) -> KeyboardGrab:
                 return _X11Grab(glfw_window)
         except Exception:
             pass
+        try:
+            from .wayland_grab import WaylandGrab
+            return WaylandGrab(glfw_window)
+        except Exception as e:
+            log.warning("Wayland keyboard grab unavailable: %s", e)
         return _NoopGrab(
-            "Wayland keyboard grab not implemented; switch to an X11 "
-            "session at login if you need iss to capture Win/Super combos"
+            "compositor keyboard capture unavailable"
         )
 
     return _NoopGrab("only Linux (X11) and Windows are supported")
