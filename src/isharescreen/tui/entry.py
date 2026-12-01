@@ -9,7 +9,7 @@ import sys
 
 
 # Flags that route to `cli.py` instead of the browser connect GUI.
-_CLI_ROUTING_FLAGS = {"--headless", "--help", "-h", "--version", "--list-decoders"}
+_CLI_ROUTING_FLAGS = {"--headless", "--help", "-h", "--version", "--list-decoders", "--saved-credentials"}
 
 
 def _restore_worker_stdio() -> None:

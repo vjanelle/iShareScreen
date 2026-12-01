@@ -47,7 +47,7 @@ _nalu_dump_f = open(_NALU_DUMP_PATH, "wb") if _NALU_DUMP_PATH else None
 
 import av
 
-from .tiles import TileFrame
+from .tiles import TileFrame, iter_burst_nalus
 from .nalu import IDR_RANGE
 from ..video_formats import hevc_chroma
 from .quality_gate import FrameQualityGate, TileVisState
@@ -312,7 +312,7 @@ class HevcDecoder:
 
     def feed_burst(self, tile_nalu_cache: dict[int, list[bytes]]) -> None:
         """Decode the session-start IDR cache synchronously, in
-        `(timestamp_index, tile_idx)` interleaved order so cross-tile
+        RTP-timestamp order so cross-tile
         POC references resolve in the shared DPB.
 
         Synchronous decode lets us measure burst success: if hwaccel is
@@ -323,7 +323,7 @@ class HevcDecoder:
         # silent NALU). Without this, a mid-session SW fallback
         # produces no IDR until the next live IDR arrives — which can
         # be tens of seconds for stable Apple streams.
-        self._burst_cache = {ti: list(nalus) for ti, nalus in tile_nalu_cache.items()}
+        self._burst_cache = tile_nalu_cache.copy()
         max_burst = max(
             (len(tile_nalu_cache[ti]) for ti in tile_nalu_cache),
             default=0,
@@ -336,43 +336,27 @@ class HevcDecoder:
         self._sync_decode_mode = True
         is_hw = self._hw_name is not None
         fed = 0
-        # Per-tile counts of NALUs we *expect* to decode — only NALUs
-        # fed AFTER the tile has received an IDR in this burst. P/B
-        # frames preceding the tile's IDR have no reference and are
-        # always going to fail; counting them as hwaccel errors makes
-        # us drop to SW whenever Apple's burst is heavy on TRAIL_R but
-        # only carries one IDR (the common case after an SSRC
-        # rollover). SW HEVC RExt 4:4:4 produces torn output so this
-        # mis-classification is visually catastrophic.
-        per_tile_seen_idr: dict[int, bool] = {ti: False for ti in tile_nalu_cache}
+        # Every tile becomes decodable after the shared context's first IDR.
+        # Do not count preceding P pictures as hardware decode failures.
+        seen_idr = False
         per_tile_expected = 0
         good_at_start = sum(t.good_count for t in self._tiles)
 
         try:
-            # Round-robin: tile-0 NAL i, tile-1 NAL i, tile-2 NAL i, tile-3 NAL i,
-            # then move to NAL i+1. This is the order Apple's encoder emits
-            # frames in real time, so the shared DPB sees POCs in their
-            # natural decode order.
-            for idx in range(max_burst):
-                for ti, nalus in tile_nalu_cache.items():
-                    if idx < len(nalus):
-                        nalu = nalus[idx]
-                        if nalu and ((nalu[0] >> 1) & 0x3F) in IDR_RANGE:
-                            per_tile_seen_idr[ti] = True
-                        if per_tile_seen_idr[ti]:
-                            per_tile_expected += 1
-                        # Drive the RPS tracker on burst NALUs so its
-                        # `seen_pocs` is populated for the live P-frames
-                        # that follow. Otherwise the first non-burst
-                        # slice references a POC the tracker never saw
-                        # and gets falsely dropped.
-                        if nalu:
-                            try:
-                                self._rps_tracker.check_slice(nalu)
-                            except Exception:
-                                pass
-                        self._decode_one(nalu, ti)
-                        fed += 1
+            for idx, (ti, nalu) in enumerate(iter_burst_nalus(tile_nalu_cache)):
+                if nalu and ((nalu[0] >> 1) & 0x3F) in IDR_RANGE:
+                    seen_idr = True
+                if seen_idr:
+                    per_tile_expected += 1
+                # Mirror the real decode order in the reference tracker.
+                if nalu:
+                    try:
+                        self._rps_tracker.check_slice(nalu)
+                        self._rps_tracker.commit_decoded()
+                    except Exception:
+                        pass
+                self._decode_one(nalu, ti)
+                fed += 1
 
                 # Hwaccel sanity check during the burst — only trigger
                 # fallback if NALUs we expected to decode (those after
@@ -748,22 +732,21 @@ class HevcDecoder:
 
     def _publish_frame(self, frame: av.VideoFrame) -> None:
         """Map `frame.pts` back to its source tile and update that slot."""
-        # One-time HW-binding truthfulness check: if we requested a hwaccel
-        # but the output is a software pixel format, the accel never bound
-        # (e.g. D3D11VA on a 4:4:4 stream) — relabel as software so the
-        # profile log / `hw_accel` are honest and downstream stops assuming
-        # a GPU surface. The decode itself is unaffected; only the label.
+        # PyAV downloads GPU frames by default, so frame.format can be
+        # yuv444p even when CUDA decoded it. Check the codec's native format
+        # before relabelling a context that permits software fallback.
         if not self._hw_verified:
             self._hw_verified = True
+            native_format = getattr(getattr(self._codec, "format", None), "name", None)
             if (self._hw_name is not None
                     and not self._hw_no_fallback
-                    and frame.format.name not in _HW_FRAME_FORMATS):
+                    and native_format not in _HW_FRAME_FORMATS):
                 log.warning(
                     "hwaccel %r did not bind for this stream (output=%s); "
                     "decoding in software", self._hw_name, frame.format.name,
                 )
                 self._hw_name = None
-            elif self._hw_name is not None and self._hw_no_fallback:
+            elif self._hw_name is not None:
                 log.info("HEVC hardware decode confirmed: %s (output=%s)",
                          self._hw_name, frame.format.name)
 
@@ -1100,8 +1083,8 @@ class HevcDecoder:
         # _try_hwaccel labels the context with the REQUESTED hwaccel, but the
         # accel only binds in get_format. e.g. DXVA2/D3D11VA are never offered
         # for HEVC 4:4:4, so on Windows Apple's stream silently decodes in
-        # software through a context still labelled "d3d11va". Re-verify from
-        # the first real frame's pixel format (see _publish_frame).
+        # software through a context still labelled "d3d11va". Re-verify the
+        # native codec format after the first decode (see _publish_frame).
         self._hw_verified = False
         self._reformatter[0] = None
         self._seen_fmts.clear()
@@ -1131,14 +1114,8 @@ class HevcDecoder:
         if tile_nalu_cache:
             self._sync_decode_mode = True
             try:
-                max_burst = max(
-                    (len(tile_nalu_cache[ti]) for ti in tile_nalu_cache),
-                    default=0,
-                )
-                for idx in range(max_burst):
-                    for ti, nalus in tile_nalu_cache.items():
-                        if idx < len(nalus):
-                            self._decode_one(nalus[idx], ti)
+                for ti, nalu in iter_burst_nalus(tile_nalu_cache):
+                    self._decode_one(nalu, ti)
                 good = sum(t.good_count for t in self._tiles)
                 log.info("software fallback burst: %d frames decoded", good)
             finally:

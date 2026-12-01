@@ -32,7 +32,7 @@ from typing import Callable, Optional
 
 import av
 
-from .tiles import TileFrame
+from .tiles import TileFrame, iter_burst_nalus
 from .quality_gate import FrameQualityGate, TileVisState
 from .hevc import _TileSlot, _av_frame_to_tile
 
@@ -292,8 +292,8 @@ class QsvHevcDecoder:
     # -- feeding -------------------------------------------------------
 
     def feed_burst(self, tile_nalu_cache: dict[int, list[bytes]]) -> None:
-        """Decode the session-start burst synchronously (round-robin across
-        tiles, matching the live arrival order) so the consumer can start
+        """Decode the session-start burst synchronously in source timestamp
+        order so the consumer can start
         immediately. Always hardware here — no software-fallback probe."""
         if self._codec is None:
             self._create_codec()
@@ -303,11 +303,9 @@ class QsvHevcDecoder:
         self._sync_decode_mode = True
         fed = 0
         try:
-            for idx in range(max_burst):
-                for ti, nalus in tile_nalu_cache.items():
-                    if idx < len(nalus):
-                        self.feed_nalu(nalus[idx], ti)
-                        fed += 1
+            for ti, nalu in iter_burst_nalus(tile_nalu_cache):
+                self.feed_nalu(nalu, ti)
+                fed += 1
         finally:
             self._sync_decode_mode = False
         good = sum(t.good_count for t in self._tiles)

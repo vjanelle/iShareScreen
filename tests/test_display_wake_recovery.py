@@ -115,3 +115,39 @@ def test_sleep_layout_without_backing_does_not_consume_wake_recovery(monkeypatch
     assert session.canvas_dims == (1920, 1080)
     session._handle_fbu(_layout())
     assert [m[0] for m in _messages(sock, peer)] == [0x03, 0x1C]
+
+
+@pytest.mark.parametrize("codec", ["avc", "hevc"])
+def test_same_size_layout_keeps_healthy_decoder_running(monkeypatch, codec):
+    clock = [100.0]
+    monkeypatch.setattr("isharescreen.proxy.session.time.monotonic", lambda: clock[0])
+    session, sock, peer = _session(codec)
+    session._handle_fbu(_layout())
+    _messages(sock, peer)
+
+    # A delayed layout confirmation can arrive well past the re-offer
+    # cooldown while the current stream is still publishing cleanly.
+    clock[0] = 106.0
+    session._last_publish_t = 105.9
+    session._handle_fbu(_layout())
+
+    assert [m[0] for m in _messages(sock, peer)] == [0x03]
+    assert session._needs_post_layout_fir is False
+
+    # Skipping a healthy confirmation must not consume the later wake arm.
+    clock[0] = 160.0
+    session._handle_fbu(_layout())
+    assert [m[0] for m in _messages(sock, peer)] == [0x03, 0x1C]
+
+
+@pytest.mark.parametrize("codec", ["avc", "hevc"])
+def test_real_resize_reoffers_even_when_decoder_is_healthy(monkeypatch, codec):
+    monkeypatch.setattr("isharescreen.proxy.session.time.monotonic", lambda: 100.0)
+    session, sock, peer = _session(codec)
+    session._handle_fbu(_layout())
+    _messages(sock, peer)
+    session._last_publish_t = 99.9
+
+    session._handle_fbu(_layout(1280, 720))
+
+    assert [m[0] for m in _messages(sock, peer)] == [0x03, 0x1C]

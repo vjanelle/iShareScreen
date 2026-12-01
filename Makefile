@@ -1,7 +1,8 @@
 UV ?= uv
 PREFIX ?= $(HOME)/.local
+HOST ?= macbook-pro
 
-.PHONY: all help setup install test dist appimage msi check-appimage-deps
+.PHONY: all help setup install test run-debug dist appimage msi check-appimage-deps
 
 # `make` prepares the environment and builds the native installer for this OS.
 all: dist
@@ -22,6 +23,7 @@ help:
 		'make setup     Sync the uv environment with build and test dependencies' \
 		'make install   Build and install the AppImage to $(PREFIX)/bin' \
 		'make test      Run the test suite' \
+		'make run-debug Run desktop session in foreground with DEBUG logs (HOST=macbook-pro, ARGS=...)' \
 		'make dist      Build Python distributions and the native platform package' \
 		'make appimage  Build the Linux AppImage' \
 		'make msi       Build the Windows EXE and MSI' \
@@ -40,6 +42,9 @@ install: appimage
 
 test:
 	QT_QPA_PLATFORM=$${QT_QPA_PLATFORM:-offscreen} $(UV) run --no-sync python -m pytest
+
+run-debug:
+	$(UV) run --no-sync iss --host "$(HOST)" --saved-credentials --frontend desktop --verbose $(ARGS)
 
 ifeq ($(OS),Windows_NT)
 dist: setup

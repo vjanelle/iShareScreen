@@ -170,12 +170,12 @@ _SSRC_ADOPT_STALL_S = 2.0
 # pending-groups dict growing unbounded on lossy links.
 _PENDING_GROUP_TTL_S = 0.2
 
-# AVC only: once a later packet exposes an RTP sequence gap, retain that access
+# Once a later packet exposes an RTP sequence gap, retain that access
 # unit (and later units behind it) briefly while an immediate NACK asks Apple
 # for the missing packet. LAN retransmits normally arrive within a few
 # milliseconds; 75 ms gives generous headroom without adding latency to
 # healthy frames, which still flush immediately.
-_AVC_RTP_REPAIR_WAIT_S = 0.075
+_RTP_REPAIR_WAIT_S = 0.075
 
 # How long a completed (marker-flushed) (SSRC, ts) key stays in the dedup
 # set so we drop late retransmits of already-processed packets without
@@ -216,6 +216,7 @@ class SessionConfig:
     auth_mode: Literal["srp", "nonsrp"] = "srp"
     advertise: Optional[AdvertiseDims] = None
     hdr: bool = False
+    hdr_white_nits: Optional[float] = None
     audio: bool = True
     # HiDPI mode for the host's virtual display, resolved to a backing:point
     # ratio by the frontend (which knows the window size):
@@ -800,7 +801,7 @@ class Session:
             raise RuntimeError("Not connected")
         log.info("send_dynamic_resolution: requesting %dx%d", width, height)
         msg = build_virtual_display(
-            width=width, height=height, hidpi_scale=hidpi_scale, hdr=False,
+            width=width, height=height, hidpi_scale=hidpi_scale, hdr=self._config.hdr,
         )
         neg.cipher.encrypt_and_send(neg.sock, msg)
         # Re-arm TCP and nudge encoder with FIRs for fresh IDRs.
@@ -1321,12 +1322,8 @@ class Session:
                 log.warning("control socket setup failed (%s); continuing without it", e)
                 self._control = None
 
-        # 11) FIR any tile that didn't pick up a real IDR in the burst.
-        # Apple's HP encoder sometimes only emits an IDR for tile 0 in
-        # the opening packets and expects the client to ask for IDRs for
-        # the others; without that, tiles 1-3 never decode and show as
-        # gray fill. The cost is one extra round-trip per missing tile.
-        missing_idr = [ti for ti in range(num_tiles) if ti not in burst.last_idr]
+        # 11) Request a missing decoder root, respecting HEVC's shared DPB.
+        missing_idr = burst.missing_idr_tiles(num_tiles)
         if missing_idr:
             log.debug("burst missed IDRs for tiles %s; sending FIR", missing_idr)
             for ti in missing_idr:
@@ -1392,7 +1389,7 @@ class Session:
         False we additionally gate the server's audio transmitter off via the
         audio-description field4 (see offers._build_mediablob) so no audio
         flows on the wire — not just skipping local decode + playback."""
-        video_offer, audio_offer = create_offers(audio_enabled=cfg.audio)
+        video_offer, audio_offer = create_offers(audio_enabled=cfg.audio, hdr=cfg.hdr)
         # Stash for mid-session 0x1c re-offers (dynamic resolution).
         self._video_offer = video_offer
         self._audio_offer = audio_offer
@@ -2283,7 +2280,16 @@ class Session:
                 pkt, _addr = sock.recvfrom(65536)
             except socket.timeout:
                 continue
-            except OSError:
+            except OSError as exc:
+                # Winsock reports an ICMP Port Unreachable from a previous
+                # UDP send as WSAECONNRESET on recvfrom. The host briefly
+                # closes its media ports during display reconfiguration;
+                # this does not invalidate our bound datagram socket.
+                if getattr(exc, "winerror", None) == 10054:
+                    log.debug("video UDP peer restarting; continuing receive")
+                    continue
+                if not self._stop_evt.is_set():
+                    log.warning("video UDP receive stopped: %s", exc)
                 return
             self._rx_pkts_video += 1
             self._rx_bytes_video += len(pkt)
@@ -2376,13 +2382,25 @@ class Session:
         start = (gap_idx + 1) % len(packets)
         return packets[start:] + packets[:start]
 
+    def _parameter_only_group(self, grp: list[_PktTuple]) -> bool:
+        if self._video_codec != "hevc" or not grp:
+            return False
+        payloads = [packet[2] for packet in self._sorted_group_packets(grp)]
+        if any(len(p) < 2 or ((p[0] >> 1) & 0x3f) not in (32, 33, 34, 48) for p in payloads):
+            return False
+        nalus = reassemble_group(payloads, has_donl=self.num_tiles > 1)
+        return bool(nalus) and all(len(n) >= 2 and ((n[0] >> 1) & 0x3f) in (32, 33, 34) for n in nalus)
+
     def _group_complete(self, key: tuple[int, int], grp: list[_PktTuple]) -> bool:
         """True when marker boundaries and the AU's sequence range are intact."""
-        if not grp or not any(p[1] for p in grp):
+        if not grp:
+            return False
+        parameter_only = self._parameter_only_group(grp)
+        if not any(p[1] for p in grp) and not parameter_only:
             return False
         packets = self._sorted_group_packets(grp)
         # The marker must terminate the circularly ordered access unit.
-        if not packets[-1][1]:
+        if not packets[-1][1] and not parameter_only:
             return False
         if any(
             ((packets[i + 1][0] - packets[i][0]) & 0xFFFF) > 1
@@ -2406,6 +2424,19 @@ class Session:
         wholly missing AU naturally arrives after the later AU that exposed
         the gap. Sequence distance restores the actual decode order.
         """
+        tile_map = getattr(self, "_ssrc_to_tile", {})
+        if self._video_codec == "hevc" and len(tile_map) > 1 and ssrc in tile_map:
+            # HEVC bands share a DPB: a repaired reference on one SSRC must
+            # precede future pictures on every other band too. RTP timestamps
+            # share the source clock; signed deltas handle clock wrap.
+            keys = [key for key in self._pending_groups if key[0] in tile_map]
+            if not keys:
+                return []
+            anchor = min(keys, key=lambda key: self._group_arrival.get(key, float("inf")))[1]
+            return sorted(keys, key=lambda key: (
+                ((key[1] - anchor + 0x80000000) & 0xffffffff) - 0x80000000,
+                tile_map[key[0]],
+            ))
         keys = [key for key in self._pending_groups if key[0] == ssrc]
         previous_marker = self._last_group_marker_seq.get(ssrc)
         if previous_marker is None:
@@ -2437,7 +2468,7 @@ class Session:
     ) -> None:
         """Accumulate one RTP payload and flush it in decode order.
 
-        Healthy groups still flush immediately at marker. An AVC group whose
+        Healthy groups still flush immediately at marker. A group whose
         marker exposes a sequence hole is retained for a short NACK repair
         window, and later timestamp groups for that SSRC wait behind it so the
         decoder never receives future P pictures before the repaired reference.
@@ -2457,10 +2488,6 @@ class Session:
 
         if not any(p[1] for p in grp):
             return
-        if self._video_codec != "avc":
-            self._flush_group(key)
-            return
-
         now = time.monotonic()
         ordered_keys = self._ordered_group_keys(ssrc)
         preceding_keys = ordered_keys[:ordered_keys.index(key)]
@@ -2469,23 +2496,13 @@ class Session:
         # the same short repair window and keep the newer AU behind it.
         for other_key in preceding_keys:
             other_grp = self._pending_groups.get(other_key, [])
-            if not any(p[1] for p in other_grp):
+            if not any(p[1] for p in other_grp) and not self._parameter_only_group(other_grp):
                 self._group_repair_deadline.setdefault(
-                    other_key, now + _AVC_RTP_REPAIR_WAIT_S,
+                    other_key, now + _RTP_REPAIR_WAIT_S,
                 )
 
-        earlier_block = any(k in self._group_repair_deadline for k in preceding_keys)
-        if earlier_block:
-            return
-
-        if not self._group_complete(key, grp):
-            self._group_repair_deadline.setdefault(
-                key, now + _AVC_RTP_REPAIR_WAIT_S,
-            )
-            return
-
-        self._group_repair_deadline.pop(key, None)
-        self._flush_group(key)
+        # Drain predecessors first, including complete parameter groups that
+        # carry no picture marker, before testing this picture's boundary.
         self._flush_ready_groups(ssrc)
 
     def _flush_ready_groups(self, ssrc: int) -> None:
@@ -2498,7 +2515,7 @@ class Session:
             grp = self._pending_groups.get(key, [])
             if not self._group_complete(key, grp):
                 self._group_repair_deadline.setdefault(
-                    key, time.monotonic() + _AVC_RTP_REPAIR_WAIT_S,
+                    key, time.monotonic() + _RTP_REPAIR_WAIT_S,
                 )
                 return
             # A predecessor may have been repaired or intentionally dropped,
@@ -2520,6 +2537,8 @@ class Session:
         ssrc, _ts = key
         packets = self._sorted_group_packets(grp)
         marker_seqs = [seq for seq, marker, _payload in packets if marker]
+        if not marker_seqs and self._parameter_only_group(grp):
+            marker_seqs = [packets[-1][0]]
         if marker_seqs:
             marker_map = getattr(self, "_last_group_marker_seq", None)
             if marker_map is None:
@@ -2743,7 +2762,7 @@ class Session:
             # internally complete AU establish a new transport anchor.
             self._last_group_marker_seq.pop(ssrc, None)
         ti = self._ssrc_to_tile.get(ssrc)
-        if self._video_codec == "avc" and ti is not None and self._decoder is not None:
+        if ti is not None and self._decoder is not None:
             trigger = (
                 f"RTP access unit incomplete after repair window ({reason}; "
                 f"packets={len(grp)} age={(now - started) * 1000:.1f}ms)"
@@ -2777,6 +2796,10 @@ class Session:
         for key, started in list(self._group_arrival.items()):
             if (key not in self._group_repair_deadline
                     and now - started > _PENDING_GROUP_TTL_S):
+                if self._parameter_only_group(self._pending_groups.get(key, [])):
+                    self._flush_group(key)
+                    unblocked_ssrcs.add(key[0])
+                    continue
                 ssrc = self._drop_incomplete_group(
                     key, reason="RTP marker timeout", now=now,
                 )
@@ -2988,7 +3011,14 @@ class Session:
                 pkt, _addr = sock.recvfrom(65536)
             except socket.timeout:
                 continue
-            except OSError:
+            except OSError as exc:
+                # Like the video leg, this UDP socket survives the peer's
+                # temporary port closure during media reconfiguration.
+                if getattr(exc, "winerror", None) == 10054:
+                    log.debug("control UDP peer restarting; continuing receive")
+                    continue
+                if not self._stop_evt.is_set():
+                    log.warning("control UDP receive stopped: %s", exc)
                 return
             self._rx_pkts_ctrl += 1
             self._rx_bytes_ctrl += len(pkt)
@@ -3326,13 +3356,22 @@ class Session:
                         # without changing its canvas. Re-arm media on those
                         # transitions too: refreshing only the cursor leaves a
                         # black picture until a manual resize sends a re-offer.
-                        # Do not re-offer on the initial layout, or on a prompt
-                        # same-size confirmation of our own re-offer. A genuine
-                        # resize must always go through, even during cooldown.
+                        # Do not restart an actively decoding stream for a
+                        # same-size notification. Even a delayed confirmation
+                        # can arrive beyond the cooldown; re-offering it rolls
+                        # the SSRCs and interrupts otherwise healthy video.
+                        # A genuine resize must always go through, even during
+                        # cooldown or while frames are still arriving.
+                        now = time.monotonic()
+                        video_active = (
+                            self._last_publish_t > 0.0
+                            and now - self._last_publish_t < 1.0
+                        )
                         needs_post_layout_arm = had_canvas and (
                             changed or (
                                 bw > 0 and bh > 0
-                                and time.monotonic() - self._last_layout_reoffer_t
+                                and not video_active
+                                and now - self._last_layout_reoffer_t
                                 >= _LAYOUT_REOFFER_COOLDOWN_S
                             )
                         )
@@ -3476,7 +3515,7 @@ class Session:
             vo = getattr(self, '_video_offer', None)
             ao = getattr(self, '_audio_offer', None)
             if vo is None or ao is None:
-                vo, ao = create_offers(audio_enabled=self._config.audio)
+                vo, ao = create_offers(audio_enabled=self._config.audio, hdr=self._config.hdr)
             msg_1c = build_0x1c(
                 ao, vo, neg.keys,
                 alt_session=self._config.alt_session,
@@ -4518,13 +4557,23 @@ class Session:
     @staticmethod
     def _bind_udp(host: str, port: int) -> socket.socket:
         s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        # Big rmem so the burst doesn't get dropped before we drain it.
         try:
-            s.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4 * 1024 * 1024)
-        except OSError:
-            pass
-        s.bind((host, port))
+            # Windows SO_REUSEADDR allows another viewer to bind the same
+            # UDP endpoint and steal packets, even across different SRTP
+            # sessions. These fixed symmetric media ports need one owner.
+            option = socket.SO_EXCLUSIVEADDRUSE if sys.platform == "win32" else socket.SO_REUSEADDR
+            s.setsockopt(socket.SOL_SOCKET, option, 1)
+            # Big rmem so the burst doesn't get dropped before we drain it.
+            try:
+                s.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4 * 1024 * 1024)
+            except OSError:
+                pass
+            s.bind((host, port))
+        except OSError as exc:
+            s.close()
+            if getattr(exc, "winerror", None) in (10013, 10048) or exc.errno == 98:
+                raise OSError(f"Cannot bind media UDP {host or '0.0.0.0'}:{port}; close other screen-sharing viewers using this port") from exc
+            raise
         return s
 
     @staticmethod

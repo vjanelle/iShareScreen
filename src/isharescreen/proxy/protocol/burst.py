@@ -18,9 +18,10 @@ from dataclasses import dataclass
 from typing import Optional
 
 from ..media.bitstream import BitReader, remove_emulation_prevention
-from ..media.nalu import IDR_RANGE, NAL_PPS, NAL_SPS, NAL_VPS, reassemble_group
+from ..media.nalu import IDR_RANGE, NAL_PPS, NAL_SPS, NAL_VPS, reassemble_group, sort_rtp_packets
 from ..media.avc_nalu import (
     APPLE_CONFIG_MARKER, NAL_SLICE_IDR, parse_avc_config, reassemble_h264)
+from ..media.tiles import BurstNaluCache
 from .srtp import SRTPDecryptor
 
 
@@ -62,6 +63,13 @@ class InitialBurst:
     burst_pending: dict[tuple[int, int], list[tuple[int, bool, bytes]]]
     codec: str = "hevc"
 
+    def missing_idr_tiles(self, num_tiles: int) -> list[int]:
+        # Apple's tiled HEVC uses one shared DPB. A tile-0 IDR roots all
+        # bands; requesting independent IDRs for tiles 1–3 is unnecessary.
+        if self.codec == "hevc" and self.last_idr:
+            return []
+        return [ti for ti in range(num_tiles) if ti not in self.last_idr]
+
 
 def gather_initial_burst(
     udp_video_buf: list[bytes],
@@ -91,6 +99,7 @@ def gather_initial_burst(
     ssrc_to_tile: dict[int, int] = {}
     ssrc_ts_groups: defaultdict[tuple[int, int], list[tuple[int, bool, bytes]]] = defaultdict(list)
     completed: set[tuple[int, int]] = set()
+    pictures: list[tuple[int, int, bytes]] = []
     processed = 0
 
     def _refresh_ssrc_map() -> None:
@@ -155,8 +164,14 @@ def gather_initial_burst(
                 # make startup depend on that group also containing a picture.
                 param_packets = [p for _, _, p in grp if len(p) >= 2
                                  and ((p[0] >> 1) & 0x3f) in (32, 33, 34, 48)]
-                for nalu in reassemble_group(param_packets, has_donl=has_donl):
-                    _harvest_hevc_params(nalu)
+                param_nalus = reassemble_group(param_packets, has_donl=has_donl)
+                harvested = [_harvest_hevc_params(nalu) for nalu in param_nalus]
+                if (len(param_packets) == len(grp) and harvested and all(harvested)
+                        and not any(marker for _, marker, _ in grp)):
+                    # Complete parameter-only groups need no picture marker.
+                    # Do not hand them to live frame-repair/timeout logic.
+                    completed.add(key)
+                    continue
             if not any(m for _, m, _ in grp):
                 continue
             ssrc, _ts = key
@@ -165,13 +180,13 @@ def gather_initial_burst(
                 completed.add(key)
                 continue
 
-            # Sort by seq with wraparound awareness.
-            seqs = [s for s, _, _ in grp]
-            if seqs and max(seqs) - min(seqs) > 0x8000:
-                base = min(seqs)
-                packets = sorted(grp, key=lambda x: (x[0] - base) & 0xFFFF)
-            else:
-                packets = sorted(grp, key=lambda x: x[0])
+            packets = sort_rtp_packets(grp)
+            if not packets[-1][1] or any(
+                ((b[0] - a[0]) & 0xffff) > 1 for a, b in zip(packets, packets[1:])
+            ):
+                # Retain holes for live NACK repair instead of feeding a
+                # truncated picture into the decoder during startup.
+                continue
 
             for _s, _t, _p in packets:
                 if _p:
@@ -196,6 +211,8 @@ def gather_initial_burst(
                         tile_nalus[ti] = [nalu]
                     elif 1 <= t <= 5:
                         tile_nalus[ti].append(nalu)
+                    if 1 <= t <= 5:
+                        pictures.append((_ts, ti, nalu))
                 completed.add(key)
                 continue
             for nalu in reassemble_group([p for _, _, p in packets], has_donl=has_donl):
@@ -205,6 +222,8 @@ def gather_initial_burst(
                 nonlocal_state.setdefault("hdr_bytes", set()).add(nalu[0])
                 if _harvest_hevc_params(nalu):
                     continue
+                if nt < 32:
+                    pictures.append((_ts, ti, nalu))
                 if nt in IDR_RANGE:
                     last_idr[ti] = nalu
                     tile_nalus[ti] = [nalu]
@@ -278,6 +297,12 @@ def gather_initial_burst(
         log.info("tile %d NALUs: %s", ti, dict(nt_counts))
     log.info("IDRs from burst: tiles %s", sorted(last_idr.keys()))
 
+    # Reconstruct source order, not round-robin list indices. A quiet tile
+    # may have only 6 pictures while another has 16 in the same burst.
+    # Signed deltas from an observed timestamp handle 32-bit RTP clock wrap.
+    anchor = pictures[0][0] if pictures else 0
+    pictures.sort(key=lambda item: (((item[0] - anchor + 0x80000000) & 0xffffffff) - 0x80000000, item[1]))
+    ordered_cache = BurstNaluCache(tile_nalus, [(ti, nalu) for _ts, ti, nalu in pictures])
     return InitialBurst(
         processed_pkt_idx=processed,
         ssrc_to_tile=ssrc_to_tile,
@@ -285,7 +310,7 @@ def gather_initial_burst(
         sps=sps_out,
         all_pps=all_pps,
         last_idr=last_idr,
-        tile_nalus=dict(tile_nalus),
+        tile_nalus=ordered_cache,
         burst_pending=burst_pending,
         codec=codec,
     )

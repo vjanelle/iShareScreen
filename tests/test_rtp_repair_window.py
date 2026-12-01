@@ -4,14 +4,15 @@ from __future__ import annotations
 import threading
 import time
 import types
+import pytest
 
 from isharescreen.proxy.media.quality_gate import FrameQualityGate
 from isharescreen.proxy.session import Session
 
 
-def _group_session() -> Session:
+def _group_session(codec="avc") -> Session:
     session = Session.__new__(Session)
-    session._video_codec = "avc"
+    session._video_codec = codec
     session._pending_groups = {}
     session._group_arrival = {}
     session._recently_flushed = {}
@@ -33,8 +34,9 @@ def test_sequence_sort_handles_65535_to_zero_wrap():
     assert [p[0] for p in ordered] == [65534, 65535, 0, 1]
 
 
-def test_missing_first_packet_of_next_group_waits_for_repair():
-    session = _group_session()
+@pytest.mark.parametrize("codec", ["avc", "hevc"])
+def test_missing_first_packet_of_next_group_waits_for_repair(codec):
+    session = _group_session(codec)
     session._last_group_marker_seq[0x1000] = 10
     key = (0x1000, 200)
 
@@ -44,8 +46,9 @@ def test_missing_first_packet_of_next_group_waits_for_repair():
     assert key in session._pending_groups
 
 
-def test_incomplete_marker_waits_and_late_packet_unblocks_in_order():
-    session = _group_session()
+@pytest.mark.parametrize("codec", ["avc", "hevc"])
+def test_incomplete_marker_waits_and_late_packet_unblocks_in_order(codec):
+    session = _group_session(codec)
     flushed: list[tuple[int, int]] = []
 
     def flush(key):
@@ -77,8 +80,9 @@ def test_incomplete_marker_waits_and_late_packet_unblocks_in_order():
     assert flushed == [first, later]
 
 
-def test_missing_marker_blocks_later_group_until_timeout():
-    session = _group_session()
+@pytest.mark.parametrize("codec", ["avc", "hevc"])
+def test_missing_marker_blocks_later_group_until_timeout(codec):
+    session = _group_session(codec)
     session._last_group_marker_seq[0x1000] = 9
     session._decoder = types.SimpleNamespace(
         _gate=FrameQualityGate(1),
@@ -112,8 +116,9 @@ def test_missing_marker_blocks_later_group_until_timeout():
     assert flushed == [later]
 
 
-def test_wholly_missing_au_retransmission_restores_decode_order():
-    session = _group_session()
+@pytest.mark.parametrize("codec", ["avc", "hevc"])
+def test_wholly_missing_au_retransmission_restores_decode_order(codec):
+    session = _group_session(codec)
     session._last_group_marker_seq[0x1000] = 9
     flushed: list[tuple[int, int]] = []
 
@@ -143,8 +148,9 @@ def test_wholly_missing_au_retransmission_restores_decode_order():
     assert flushed == [retransmitted, later]
 
 
-def test_expired_repair_drops_frame_and_arms_reference_recovery():
-    session = _group_session()
+@pytest.mark.parametrize("codec", ["avc", "hevc"])
+def test_expired_repair_drops_frame_and_arms_reference_recovery(codec):
+    session = _group_session(codec)
     gate = FrameQualityGate(1)
     broken: list[str] = []
     session._decoder = types.SimpleNamespace(
@@ -188,3 +194,50 @@ def test_sequence_gap_wakes_nack_without_immediate_decoder_failure():
     assert session._nack_pending[0x1000] == {11}
     assert gate._keyframe_required == set()
     assert session._tx_wakeup.is_set()
+
+
+def test_hevc_repair_holds_other_tiles_that_share_the_reference():
+    session = _group_session("hevc")
+    session._ssrc_to_tile = {0x1000: 0, 0x1001: 1}
+    flushed = []
+
+    def flush(key):
+        flushed.append(key)
+        packets = session._sorted_group_packets(session._pending_groups.pop(key))
+        session._last_group_marker_seq[key[0]] = packets[-1][0]
+        session._group_arrival.pop(key, None)
+        session._group_repair_deadline.pop(key, None)
+
+    session._flush_group = flush
+    reference = (0x1000, 100)
+    dependent = (0x1001, 200)
+    session._queue_video_group_packet(*reference, 10, False, b"a")
+    session._queue_video_group_packet(*reference, 12, True, b"c")
+    session._queue_video_group_packet(*dependent, 20, True, b"dependent")
+    assert flushed == []
+    session._queue_video_group_packet(*reference, 11, False, b"repair")
+    assert flushed == [reference, dependent]
+
+
+def test_markerless_hevc_parameters_are_harvested_before_next_picture():
+    import struct
+    session = _group_session("hevc")
+    session._negotiation = types.SimpleNamespace(canvas_tiles=1)
+    session._ssrc_to_tile = {0x1000: 0}
+    flushed = []
+
+    def flush(key):
+        flushed.append(key)
+        packets = session._sorted_group_packets(session._pending_groups.pop(key))
+        session._last_group_marker_seq[key[0]] = packets[-1][0]
+        session._group_arrival.pop(key, None)
+        session._group_repair_deadline.pop(key, None)
+
+    session._flush_group = flush
+    parameters, picture = (0x1000, 100), (0x1000, 200)
+    sps = b"\x42\x01\x80"
+    ap = b"\x60\x01" + struct.pack(">H", len(sps)) + sps
+    session._queue_video_group_packet(*parameters, 10, False, ap)
+    session._queue_video_group_packet(*picture, 11, True, b"\x28\x01\x80")
+    assert flushed == [parameters, picture]
+    assert session._group_repair_deadline == {}

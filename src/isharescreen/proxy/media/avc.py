@@ -35,7 +35,7 @@ from .decode_common import (
     _CODEC_FLAG_LOW_DELAY, _CODEC_FLAG2_FAST,
     _NAL_START_CODE, _TileSlot, _av_frame_to_tile, chroma_trace,
 )
-from .tiles import TileFrame
+from .tiles import TileFrame, iter_burst_nalus
 from .quality_gate import FrameQualityGate
 
 log = logging.getLogger(__name__)
@@ -348,9 +348,8 @@ class AvcDecoder:
     # -- feed ----------------------------------------------------------
 
     def feed_burst(self, tile_nalu_cache: dict) -> None:
-        for ti, nalus in tile_nalu_cache.items():
-            for nalu in nalus:
-                self.feed_nalu(nalu, ti)
+        for ti, nalu in iter_burst_nalus(tile_nalu_cache):
+            self.feed_nalu(nalu, ti)
 
     def feed_nalu(self, nalu: bytes, tile_idx: int, donl: Optional[int] = None) -> None:
         if not nalu or not (0 <= tile_idx < self.num_tiles):

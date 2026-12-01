@@ -63,8 +63,37 @@ For command-line use, the existing CLI entry remains available after installing
 the Python package:
 
 ```powershell
-iss --host mac.local -u me
+iss --host mac.local -u me --password-stdin
 ```
+
+`--password-stdin` masks the password when run interactively. To reuse the
+host/account and password saved by the connect window:
+
+```powershell
+uv run --no-sync iss --saved-credentials --frontend desktop --verbose
+```
+
+For development, `make run-debug` runs a foreground desktop session using
+saved credentials and DEBUG logging. It defaults to `HOST=macbook-pro`;
+override the host or pass session options with `ARGS`.
+
+Windows HDR uses HEVC 10-bit 4:4:4 decoding (including NVIDIA NVDEC), preserves
+the stream's color metadata, and presents linear scRGB through a D3D12 FP16
+surface. Enable HDR for the viewer's monitor in Windows display settings and
+select HDR in the native connect window, or run:
+
+```powershell
+make run-debug ARGS="--hdr"
+```
+
+Desktop white follows the monitor's Windows SDR brightness setting, including
+when moving the viewer between monitors. `--hdr-white-nits 240` overrides it.
+This is an exposure adjustment for the remote desktop and scales HDR highlights
+too; use `--hdr-white-nits 80` for the stream's absolute PQ luminance.
+The log identifies the actual decoded bit depth/transfer function and the
+selected white level; enabling hardware decoding alone does not enable HDR.
+Only one viewer may own the fixed media UDP ports on Windows; close another
+session before starting a foreground debug session.
 
 #### Linux (Debian / Ubuntu)
 

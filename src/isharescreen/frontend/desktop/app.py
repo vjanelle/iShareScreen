@@ -40,6 +40,21 @@ _KEYSYM_SUPER_R = 0xffec
 log = logging.getLogger(__name__)
 
 
+def _configure_surface(context, device, *, hdr: bool) -> str:
+    """FP16 DXGI surfaces use linear scRGB; SDR keeps the existing format."""
+    preferred = context.get_preferred_format(device.adapter)
+    if hdr:
+        if sys.platform != "win32" or device.adapter.info.get("backend_type") != "D3D12":
+            raise RuntimeError("HDR presentation currently requires Windows with the D3D12 backend")
+        surface_format = "rgba16float"
+    else:
+        surface_format = preferred.removesuffix("-srgb")
+    context.configure(device=device, format=surface_format, alpha_mode="opaque")
+    if hdr:
+        log.info("HDR presentation: D3D12 FP16 linear scRGB (1.0 = 80 nits); enable HDR in Windows display settings")
+    return surface_format
+
+
 def _create_viewer_window(*, title, size):
     # RenderCanvas creates the GLFW window hidden and then shows it. Prevent
     # both creation and showing from activating it over another application.
@@ -436,16 +451,30 @@ def run(
              _adapter_info.get("device"), _adapter_info.get("vendor"),
              " [fallback]" if _gpu_fallback else "")
     surface_ctx = window.get_context("wgpu")
-    # Pick the linear variant so we don't double-encode sRGB.
-    preferred = surface_ctx.get_preferred_format(adapter)
-    surface_format = (
-        preferred[: -len("-srgb")] if preferred.endswith("-srgb") else preferred
-    )
-    surface_ctx.configure(
-        device=device, format=surface_format, alpha_mode="opaque",
-    )
+    try:
+        surface_format = _configure_surface(surface_ctx, device, hdr=config.hdr)
+        renderer = Renderer(device, surface_format, canvas_w, canvas_h, hdr=config.hdr)
+    except Exception:
+        session.close()
+        window.close()
+        raise
 
-    renderer = Renderer(device, surface_format, canvas_w, canvas_h)
+    if config.hdr:
+        from .windows_hdr import WindowsHdrLuminance
+        hdr_luminance = WindowsHdrLuminance()
+    _white_logged = {}
+
+    def _apply_hdr_white(viewer_window):
+        if not config.hdr:
+            return
+        hwnd = glfw.get_win32_window(viewer_window)
+        nits = (config.hdr_white_nits if config.hdr_white_nits is not None
+                else hdr_luminance.for_window(hwnd))
+        renderer.set_hdr_white_nits(nits)
+        if _white_logged.get(hwnd) != nits:
+            _white_logged[hwnd] = nits
+            log.info("HDR desktop white: %.0f nits (%s)", nits,
+                     "manual override" if config.hdr_white_nits is not None else "Windows display setting")
 
     def _cursor_user_mult() -> float:
         """Manual ISS_CURSOR_SCALE multiplier (default 1.0)."""
@@ -758,7 +787,7 @@ def run(
         except Exception:
             pass
         ctx2 = w2.get_context("wgpu")
-        ctx2.configure(device=device, format=surface_format, alpha_mode="opaque")
+        _configure_surface(ctx2, device, hdr=config.hdr)
         st = _types.SimpleNamespace(
             window=w2, glfw_window=gw2, crop=crop, cursor=None, last_drawn=None,
             button_mask=0, in_win={"v": True}, wheel_accum=[0.0], wheel_last=[0.0],
@@ -858,6 +887,7 @@ def run(
 
         def draw2():
             try:
+                _apply_hdr_white(gw2)
                 target = ctx2.get_current_texture()
                 renderer.set_source_rect(st.crop)
                 if _canvas_cursor:
@@ -905,6 +935,7 @@ def run(
 
     def draw_callback():
         try:
+            _apply_hdr_white(glfw_window)
             target = surface_ctx.get_current_texture()
             # Multi-window: re-assert THIS window's crop before drawing. The
             # shared renderer's source-rect is left at the last secondary's crop
@@ -1217,7 +1248,7 @@ def run(
         slot_h = canvas_h // num_tiles if num_tiles else canvas_h
         slot_h_resolved = False
         first_seen = [False] * num_tiles
-        renderer = Renderer(device, surface_format, canvas_w, canvas_h)
+        renderer = Renderer(device, surface_format, canvas_w, canvas_h, hdr=config.hdr)
         # In the default single-monitor/auto mode, a layout gap may first
         # appear on a later dynamic resize rather than in the initial layout.
         # Arm the corrective crop then too. `_mw_views` is non-empty once a
@@ -1302,9 +1333,15 @@ def run(
                 log.error("send_dynamic_resolution failed: %s", e)
                 return
 
+    _hdr_check_t = 0.0
     while time.monotonic() < deadline:
         glfw.poll_events()
         _apply_pending_cursor()
+        if config.hdr and time.monotonic() - _hdr_check_t >= 1.0:
+            _hdr_check_t = time.monotonic()
+            # Refresh white level after moving between monitors or changing
+            # Windows SDR brightness, including over a static remote screen.
+            _cursor_dirty["v"] = True
         # Hide the local OS cursor only once the overlay can actually draw —
         # a shape has been uploaded (_last_cursor_img) AND a pointer position
         # is known (cursor, set on the first in-window move). Until then keep

@@ -16,6 +16,38 @@ FRAGMENTS = [b"\x62\x01\x94\xaa\xbb", b"\x62\x01\x54\xcc\xdd"]
 
 
 class HevcSinglePicturePacketTests(unittest.TestCase):
+    @patch.dict(os.environ, {"ISS_TILES_PER_FRAME": "1"})
+    def test_burst_fragment_order_survives_sequence_wrap(self):
+        self._check_wrapped_burst(missing_middle=False)
+
+    @patch.dict(os.environ, {"ISS_TILES_PER_FRAME": "1"})
+    def test_burst_does_not_decode_fragmented_picture_with_sequence_hole(self):
+        self._check_wrapped_burst(missing_middle=True)
+
+    def _check_wrapped_burst(self, *, missing_middle):
+        payloads = [(65533, 999, AP, False),
+                    (65534, 1000, b"\x62\x01\x94\xaa", False),
+                    (0, 1000, b"\x62\x01\x54\xcc", True)]
+        if not missing_middle:
+            payloads.append((65535, 1000, b"\x62\x01\x14\xbb", False))
+        packets = [struct.pack(">BBHII", 0x80, 100 | (128 if marker else 0), seq, ts, 99) + p
+                   for seq, ts, p, marker in payloads]
+
+        class DecryptedPackets:
+            def decrypt(self, packet):
+                return packet[:12], packet[12:]
+
+            def get_primary_ssrc_group(self, tier=0):
+                return {99}
+
+        burst = gather_initial_burst(packets, DecryptedPackets(), min_packets=0,
+                                     settle_seconds=0, deadline_seconds=0)
+        if missing_middle:
+            self.assertFalse(burst.last_idr)
+            self.assertIn((99, 1000), burst.burst_pending)
+        else:
+            self.assertEqual(burst.last_idr[0], b"\x28\x01\xaa\xbb\xcc")
+
     def test_aggregation_keeps_parameter_sets_without_donl(self):
         self.assertEqual(reassemble_group([AP], has_donl=False), [VPS, SPS, PPS])
 
@@ -48,6 +80,7 @@ class HevcSinglePicturePacketTests(unittest.TestCase):
         burst = gather_initial_burst(packets, DecryptedPackets(), min_packets=0,
                                      settle_seconds=0, deadline_seconds=0, codec="hevc")
         self.assertEqual((burst.vps, burst.sps, burst.all_pps[0]), (VPS, SPS, PPS))
+        self.assertNotIn((99, 999), burst.burst_pending)
 
     @patch.dict(os.environ, {"ISS_VIDEO_CODEC": "hevc", "ISS_HEVC_CHROMA": "420",
                              "ISS_TILES_PER_FRAME": "1"})

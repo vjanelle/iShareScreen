@@ -97,9 +97,14 @@ def _make_parser() -> argparse.ArgumentParser:
     # For unattended use, pipe via --password-stdin
     # (`echo "$PW" | iss ... --password-stdin`); for interactive use,
     # let the connect prompt handle it via getpass.
-    g.add_argument(
+    passwords = g.add_mutually_exclusive_group()
+    passwords.add_argument(
         "--password-stdin", action="store_true",
         help="read password from the first line of stdin",
+    )
+    passwords.add_argument(
+        "--saved-credentials", action="store_true",
+        help="read the password from the desktop credential store; use the last saved host/account when omitted",
     )
     g.add_argument("--port", type=int, default=5900, help="TCP port (default 5900)")
     g.add_argument(
@@ -146,8 +151,10 @@ def _make_parser() -> argparse.ArgumentParser:
     )
     g.add_argument(
         "--hdr", action="store_true",
-        help="advertise HDR-capable viewer to the host",
+        help="enable HDR negotiation and Windows D3D12 HDR presentation",
     )
+    g.add_argument("--hdr-white-nits", type=float, default=None,
+                   help="HDR desktop white level in nits (40–1000; defaults to the Windows display setting)")
     g.add_argument(
         "--display", metavar="N|all|combined", default=None,
         help=(
@@ -297,6 +304,24 @@ def _password_from_args(args: argparse.Namespace) -> Optional[str]:
     """Read --password-stdin, or return None so the connect prompt
     handles it interactively. We deliberately don't accept a password
     on the command line — argv shows up in `ps` and shell history."""
+    if getattr(args, "saved_credentials", False):
+        from .gui.credential_store import read_password
+        from .tui.storage import load_last
+
+        last = load_last()
+        if not args.host and last:
+            args.host = last.host.strip()
+        if not args.user and last and args.host == last.host.strip():
+            args.user = last.user.strip()
+        if not args.host or not args.user:
+            raise SystemExit("--saved-credentials requires a saved host/account or explicit --host and --user")
+        try:
+            password = read_password(args.host, args.user)
+        except OSError:
+            raise SystemExit("Could not read the desktop credential store; unlock it and try again") from None
+        if not password:
+            raise SystemExit("No saved password for this host/account; save it in the connect GUI first")
+        return password
     if args.password_stdin:
         if sys.stdin.isatty():
             # Typed at a terminal, not piped: read it masked (getpass) so the
@@ -359,12 +384,13 @@ def _setup_logging(args: argparse.Namespace) -> None:
 # ── config build ─────────────────────────────────────────────────────
 
 def _build_session_config(args: argparse.Namespace) -> SessionConfig:
-    """Build a SessionConfig from CLI flags. Requires every input to come
-    from a flag (no stdin/terminal prompts) -- this entry point serves
-    `iss --headless` (CI / scripted smoke) and the TUI's spawned child
-    viewer, both of which always pass the full set of flags. Interactive
-    use goes through `isharescreen.tui` instead."""
+    """Build a SessionConfig from flags and the selected password source.
+
+    Saved credentials are read only with explicit --saved-credentials opt-in.
+    """
     cli_password = _password_from_args(args)
+    if args.hdr_white_nits is not None and not 40 <= args.hdr_white_nits <= 1000:
+        raise SystemExit("--hdr-white-nits must be between 40 and 1000")
     cli_advertise = _parse_advertise(args.advertise)
     # For a fixed --advertise WxH, the --hidpi mode determines the backing
     # scale. 'on'/'off' are display-independent so we resolve them here
@@ -407,7 +433,7 @@ def _build_session_config(args: argparse.Namespace) -> SessionConfig:
         auth_mode=args.auth,
         advertise=cli_advertise,
         dynamic_resolution=dynamic_resolution,
-        hdr=args.hdr,
+        hdr=args.hdr, hdr_white_nits=args.hdr_white_nits,
         hidpi=args.hidpi,
         curtain=args.curtain,
         audio=args.audio,

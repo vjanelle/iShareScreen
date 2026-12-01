@@ -709,7 +709,7 @@ def connect_and_negotiate(
     if share_console and alt_session:
         raise ValueError("share_console and alt_session are mutually exclusive")
     if audio_offer is None or video_offer is None:
-        v_off, a_off = create_offers()
+        v_off, a_off = create_offers(hdr=hdr)
         audio_offer = audio_offer or a_off
         video_offer = video_offer or v_off
 

@@ -28,7 +28,7 @@ import time
 from dataclasses import dataclass, field
 from typing import Callable, Optional
 
-from .tiles import TileFrame
+from .tiles import TileFrame, iter_burst_nalus
 from .nalu import IDR_RANGE
 from .quality_gate import FrameQualityGate
 
@@ -174,18 +174,12 @@ class VTHevcDecoder:
     # -- feed ---------------------------------------------------------------
 
     def feed_burst(self, tile_nalu_cache: dict) -> None:
-        """Feed the session-start IDR burst in ROUND-ROBIN (tile-0 NAL i,
-        tile-1 NAL i, … then NAL i+1) — the order Apple's encoder emits frames
-        in real time, so VT's DPB sees POCs in natural decode order. (Feeding
-        each tile's NALUs grouped instead corrupts the cross-tile references.)"""
+        """Feed the session-start burst in source timestamp order so VT's
+        shared DPB sees cross-tile references before dependent pictures."""
         if not tile_nalu_cache:
             return
-        max_burst = max((len(v) for v in tile_nalu_cache.values()), default=0)
-        for idx in range(max_burst):
-            for ti in sorted(tile_nalu_cache):
-                nalus = tile_nalu_cache[ti]
-                if idx < len(nalus):
-                    self.feed_nalu(nalus[idx], ti)
+        for ti, nalu in iter_burst_nalus(tile_nalu_cache):
+            self.feed_nalu(nalu, ti)
 
     def feed_nalu(self, nalu: bytes, tile_idx: int,
                   donl: Optional[int] = None) -> None:

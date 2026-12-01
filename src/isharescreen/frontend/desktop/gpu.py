@@ -25,6 +25,7 @@ import os
 
 import numpy as np
 import wgpu
+from .color import WGSL_COLOR, color_uniform, normalized_plane
 
 # Opt-in cursor-overlay diagnostics. Set ISS_CURSOR_DEBUG=1 to log, on a
 # throttle, why the overlay did or didn't draw each frame.
@@ -200,9 +201,13 @@ class Renderer:
 
     def __init__(
         self, device: wgpu.GPUDevice, surface_format: wgpu.TextureFormat,
-        canvas_w: int, canvas_h: int,
+        canvas_w: int, canvas_h: int, *, hdr: bool = False,
     ) -> None:
         self._device = device
+        self._hdr = hdr
+        self._hdr_white_nits = 80.0
+        if hdr and surface_format != "rgba16float":
+            raise ValueError("HDR requires an rgba16float scRGB surface")
         self._w = canvas_w
         self._h = canvas_h
 
@@ -238,7 +243,7 @@ class Renderer:
         self._chroma_ratio: tuple[float, float] = (1.0, 1.0)
 
         tex_kw = dict(
-            format=wgpu.TextureFormat.r8unorm,
+            format="r16float" if hdr else wgpu.TextureFormat.r8unorm,
             usage=wgpu.TextureUsage.TEXTURE_BINDING | wgpu.TextureUsage.COPY_DST,
             size=(canvas_w, canvas_h, 1),
         )
@@ -246,35 +251,38 @@ class Renderer:
         self._u_tex = device.create_texture(**tex_kw)
         self._v_tex = device.create_texture(**tex_kw)
         self._uv_tex = device.create_texture(
-            format=wgpu.TextureFormat.rg8unorm,
+            format="rg16float" if hdr else wgpu.TextureFormat.rg8unorm,
             usage=wgpu.TextureUsage.TEXTURE_BINDING | wgpu.TextureUsage.COPY_DST,
             size=(canvas_w, canvas_h, 1),
         )
         # WGPU does not guarantee initialised texture contents. On Mesa
         # i915 we observed unwritten Y/U/V regions sample as bright
         # green. Pre-fill: Y=0 + UV=128 → BT.709 full-range black.
-        zeros_y = np.zeros((canvas_h, canvas_w), dtype=np.uint8)
-        neutral_uv = np.full((canvas_h, canvas_w), 128, dtype=np.uint8)
-        neutral_uv2 = np.full((canvas_h, canvas_w, 2), 128, dtype=np.uint8)
+        dtype = np.float16 if hdr else np.uint8
+        sample_bytes = 2 if hdr else 1
+        zeros_y = np.zeros((canvas_h, canvas_w), dtype=dtype)
+        neutral_uv = np.full((canvas_h, canvas_w), 0.5 if hdr else 128, dtype=dtype)
+        neutral_uv2 = np.full((canvas_h, canvas_w, 2), 0.5 if hdr else 128, dtype=dtype)
         device.queue.write_texture(
             {"texture": self._y_tex, "origin": (0, 0, 0)}, zeros_y,
-            {"offset": 0, "bytes_per_row": canvas_w},
+            {"offset": 0, "bytes_per_row": canvas_w * sample_bytes},
             (canvas_w, canvas_h, 1),
         )
         for tex in (self._u_tex, self._v_tex):
             device.queue.write_texture(
                 {"texture": tex, "origin": (0, 0, 0)}, neutral_uv,
-                {"offset": 0, "bytes_per_row": canvas_w},
+                {"offset": 0, "bytes_per_row": canvas_w * sample_bytes},
                 (canvas_w, canvas_h, 1),
             )
         device.queue.write_texture(
             {"texture": self._uv_tex, "origin": (0, 0, 0)}, neutral_uv2,
-            {"offset": 0, "bytes_per_row": canvas_w * 2},
+            {"offset": 0, "bytes_per_row": canvas_w * 2 * sample_bytes},
             (canvas_w, canvas_h, 1),
         )
         log.info(
-            "renderer: Y r8 + (U,V r8 | UV rg8) %dx%d (%.1f MB) — pre-cleared to black",
-            canvas_w, canvas_h, 5 * canvas_w * canvas_h / 1e6,
+            "renderer: %s %dx%d (%.1f MB) — pre-cleared to black",
+            "FP16 YUV → linear scRGB HDR" if hdr else "Y r8 + (U,V r8 | UV rg8)",
+            canvas_w, canvas_h, 5 * sample_bytes * canvas_w * canvas_h / 1e6,
         )
 
         sampler = device.create_sampler(
@@ -317,16 +325,27 @@ class Renderer:
         self._tex_entry = tex_entry
         self._uniform_entry = uniform_entry
         self._uniform_resource = uniform_resource
+        self._color_buffer = device.create_buffer(
+            size=48, usage=wgpu.BufferUsage.UNIFORM | wgpu.BufferUsage.COPY_DST,
+        ) if hdr else None
+        if hdr:
+            device.queue.write_buffer(self._color_buffer, 0,
+                np.array([0, 1, 0.5, 1, 0.2126, 0.0722, 1, 1, 1, 0, 0, 0], dtype=np.float32))
+        self._last_color = None
+        self._last_signal = None
 
         # ── planar pipeline: Y + U + V (3× r8unorm) ─────────────────────
-        planar_shader = device.create_shader_module(code=WGSL)
-        planar_layout = device.create_bind_group_layout(entries=[
+        planar_shader = device.create_shader_module(code=self._video_shader(WGSL, 5))
+        planar_entries = [
             {"binding": 0, **tex_entry},
             {"binding": 1, **tex_entry},
             {"binding": 2, **tex_entry},
             {"binding": 3, "visibility": wgpu.ShaderStage.FRAGMENT, "sampler": {}},
             {"binding": 4, **uniform_entry},
-        ])
+        ]
+        if hdr:
+            planar_entries.append({"binding": 5, **uniform_entry})
+        planar_layout = device.create_bind_group_layout(entries=planar_entries)
         self._pipeline_planar = device.create_render_pipeline(
             layout=device.create_pipeline_layout(bind_group_layouts=[planar_layout]),
             vertex={"module": planar_shader, "entry_point": "vs"},
@@ -344,7 +363,7 @@ class Renderer:
                 {"binding": 2, "resource": self._v_tex.create_view()},
                 {"binding": 3, "resource": sampler},
                 {"binding": 4, "resource": uniform_resource},
-            ],
+            ] + ([{"binding": 5, "resource": {"buffer": self._color_buffer}}] if hdr else []),
         )
 
         # nv24 (biplanar) pipeline is built lazily on the first nv24 tile —
@@ -378,7 +397,20 @@ class Renderer:
             size=16,  # vec4 NDC rect
             usage=wgpu.BufferUsage.UNIFORM | wgpu.BufferUsage.COPY_DST,
         )
-        cur_shader = device.create_shader_module(code=WGSL_CURSOR)
+        cursor_code = WGSL_CURSOR
+        if hdr:
+            cursor_code = """
+                struct DisplayLight { levels: vec4<f32>, encoding: vec4<f32>, display: vec4<f32>, };
+                @group(0) @binding(3) var<uniform> D: DisplayLight;
+            """ + cursor_code
+            cursor_code = cursor_code.replace(
+                "return textureSample(cur_tex, cur_samp, in.uv);",
+                """let c = textureSample(cur_tex, cur_samp, in.uv);
+                let linear = select(pow((c.rgb + vec3<f32>(0.055)) / 1.055, vec3<f32>(2.4)),
+                                    c.rgb / 12.92, c.rgb <= vec3<f32>(0.04045));
+                return vec4<f32>(linear * D.display.x, c.a);""",
+            )
+        cur_shader = device.create_shader_module(code=cursor_code)
         self._cursor_bind_layout = device.create_bind_group_layout(entries=[
             {"binding": 0, "visibility": wgpu.ShaderStage.VERTEX,
              "buffer": {"type": wgpu.BufferBindingType.uniform}},
@@ -386,7 +418,8 @@ class Renderer:
              "texture": {"sample_type": wgpu.TextureSampleType.float,
                          "view_dimension": "2d"}},
             {"binding": 2, "visibility": wgpu.ShaderStage.FRAGMENT, "sampler": {}},
-        ])
+        ] + ([{"binding": 3, "visibility": wgpu.ShaderStage.FRAGMENT,
+                "buffer": {"type": wgpu.BufferBindingType.uniform}}] if hdr else []))
         self._cursor_pipeline = device.create_render_pipeline(
             layout=device.create_pipeline_layout(
                 bind_group_layouts=[self._cursor_bind_layout]),
@@ -412,6 +445,24 @@ class Renderer:
             primitive={"topology": wgpu.PrimitiveTopology.triangle_strip},
         )
 
+    def _video_shader(self, source: str, color_binding: int) -> str:
+        if not self._hdr:
+            return source
+        return WGSL_COLOR.replace("COLOR_BINDING", str(color_binding)) + source.replace(
+            "return vec4<f32>(r, g, b, 1.0);",
+            "return vec4<f32>(signal_to_scrgb(vec3<f32>(y, cb + 0.5, cr + 0.5)), 1.0);",
+        )
+
+    def set_hdr_white_nits(self, white_nits: float) -> None:
+        if not self._hdr or white_nits == self._hdr_white_nits:
+            return
+        if not 40 <= white_nits <= 1000:
+            raise ValueError("HDR white level must be between 40 and 1000 nits")
+        self._hdr_white_nits = float(white_nits)
+        self._device.queue.write_buffer(self._color_buffer, 32,
+            np.array([white_nits / 80.0, 0, 0, 0], dtype=np.float32))
+        self._last_color = None
+
     def _ensure_biplanar(self) -> None:
         """Lazily build the nv24 (Y r8 + interleaved-UV rg8) render pipeline on
         first use. Deferred from __init__ so platforms that only ever hit the
@@ -421,13 +472,16 @@ class Renderer:
         if self._pipeline_biplanar is not None:
             return
         device = self._device
-        biplanar_shader = device.create_shader_module(code=WGSL_BIPLANAR)
-        biplanar_layout = device.create_bind_group_layout(entries=[
+        biplanar_shader = device.create_shader_module(code=self._video_shader(WGSL_BIPLANAR, 4))
+        entries = [
             {"binding": 0, **self._tex_entry},
             {"binding": 1, **self._tex_entry},
             {"binding": 2, "visibility": wgpu.ShaderStage.FRAGMENT, "sampler": {}},
             {"binding": 3, **self._uniform_entry},
-        ])
+        ]
+        if self._hdr:
+            entries.append({"binding": 4, **self._uniform_entry})
+        biplanar_layout = device.create_bind_group_layout(entries=entries)
         self._pipeline_biplanar = device.create_render_pipeline(
             layout=device.create_pipeline_layout(bind_group_layouts=[biplanar_layout]),
             vertex={"module": biplanar_shader, "entry_point": "vs"},
@@ -444,7 +498,7 @@ class Renderer:
                 {"binding": 1, "resource": self._uv_tex.create_view()},
                 {"binding": 2, "resource": self._sampler},
                 {"binding": 3, "resource": self._uniform_resource},
-            ],
+            ] + ([{"binding": 4, "resource": {"buffer": self._color_buffer}}] if self._hdr else []),
         )
 
     def upload_tile(self, tile_index: int, tile, slot_height: int) -> None:
@@ -488,6 +542,36 @@ class Renderer:
             self._content_h = origin_y + rows
         # Diagnostics: how this tile actually landed in the texture.
         self._dbg_tiles[tile_index] = (w, tile.height, slot_height, origin_y, rows)
+
+        if self._hdr:
+            signal = color_uniform(tile, self._hdr_white_nits).tobytes()
+            if signal != self._last_color:
+                self._device.queue.write_buffer(self._color_buffer, 0, signal)
+                self._last_color = signal
+            if signal[:32] != self._last_signal:
+                self._last_signal = signal[:32]
+                log.info("HDR signal: depth=%d range=%d matrix=%d primaries=%d transfer=%d → scRGB",
+                         tile.bit_depth, tile.color_range, tile.colorspace,
+                         tile.color_primaries, tile.color_trc)
+            y = normalized_plane(tile.y, tile.y_stride, w, tile.height, tile.bit_depth)
+            self._device.queue.write_texture(
+                {"texture": self._y_tex, "origin": origin}, np.ascontiguousarray(y[:rows]),
+                {"bytes_per_row": w * 2}, (w, rows, 1),
+            )
+            cw, ch = tile.chroma_width, tile.chroma_height
+            chroma_origin_y = origin_y * ch // tile.height
+            chroma_rows = min(ch, max(0, self._h - chroma_origin_y))
+            buffers = ((self._uv_tex, tile.u, cw * 2),) if tile.v is None else (
+                (self._u_tex, tile.u, cw), (self._v_tex, tile.v, cw),
+            )
+            for texture, data, plane_w in buffers:
+                values = normalized_plane(data, tile.uv_stride, plane_w, ch, tile.bit_depth)
+                self._device.queue.write_texture(
+                    {"texture": texture, "origin": (0, chroma_origin_y, 0)},
+                    np.ascontiguousarray(values[:chroma_rows]),
+                    {"bytes_per_row": plane_w * 2}, (cw, chroma_rows, 1),
+                )
+            return
 
         y = np.frombuffer(tile.y, dtype=np.uint8)
         if tile.y_stride == w:
@@ -629,7 +713,7 @@ class Renderer:
                                             "offset": 0, "size": 16}},
                 {"binding": 1, "resource": tex.create_view()},
                 {"binding": 2, "resource": self._cursor_sampler},
-            ],
+            ] + ([{"binding": 3, "resource": {"buffer": self._color_buffer}}] if self._hdr else []),
         )
 
     def set_cursor_pos(self, pos: "tuple[int, int] | None") -> None:

@@ -34,6 +34,13 @@ class TileFrame:
     uv_stride: int
     chroma_width: int
     chroma_height: int
+    # Planar >8-bit samples are little-endian, least-significant-bit aligned.
+    # FFmpeg AVColor* enum values survive hardware frame downloads unchanged.
+    bit_depth: int = 8
+    color_range: int = 2
+    colorspace: int = 1
+    color_primaries: int = 1
+    color_trc: int = 1
 
     @property
     def is_nv12_passthrough(self) -> bool:
@@ -44,4 +51,30 @@ class TileFrame:
         return self.chroma_width == self.width and self.chroma_height == self.height
 
 
-__all__ = ["TileFrame"]
+class BurstNaluCache(dict[int, list[bytes]]):
+    """Per-tile compatibility view plus the actual RTP-timestamp decode order.
+
+    Tiles can have different update rates. Their list indices are therefore
+    not frame timestamps and cannot reconstruct cross-tile decode order.
+    """
+
+    def __init__(self, tiles, decode_order):
+        super().__init__((ti, list(nalus)) for ti, nalus in tiles.items())
+        self.decode_order = list(decode_order)
+
+    def copy(self):
+        return BurstNaluCache(self, self.decode_order)
+
+
+def iter_burst_nalus(cache):
+    if isinstance(cache, BurstNaluCache):
+        yield from cache.decode_order
+        return
+    # Legacy callers without RTP timestamps can only supply round-robin order.
+    for index in range(max((len(v) for v in cache.values()), default=0)):
+        for ti in sorted(cache):
+            if index < len(cache[ti]):
+                yield ti, cache[ti][index]
+
+
+__all__ = ["TileFrame", "BurstNaluCache", "iter_burst_nalus"]

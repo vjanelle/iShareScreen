@@ -143,9 +143,16 @@ def _av_frame_to_tile(
     fmt = frame.format.name
     width = frame.width
     height = frame.height
+    metadata = {
+        name: int(getattr(frame, name, default))
+        for name, default in (("color_range", 2), ("colorspace", 1),
+                              ("color_primaries", 1), ("color_trc", 1))
+    }
     if fmt not in seen_fmts:
         seen_fmts.add(fmt)
-        log.info("decoded frame format: %s (%dx%d)", fmt, width, height)
+        log.info("decoded frame format: %s (%dx%d) range=%d matrix=%d primaries=%d transfer=%d",
+                 fmt, width, height, metadata["color_range"], metadata["colorspace"],
+                 metadata["color_primaries"], metadata["color_trc"])
 
     if fmt in _HW_FRAME_FORMATS:
         if reformatter_holder[0] is None:
@@ -170,7 +177,7 @@ def _av_frame_to_tile(
         frame = reformatter_holder[0].reformat(frame, format="yuv444p")
         fmt = frame.format.name
 
-    if fmt in ("nv12", "nv21"):
+    if fmt in ("nv12", "nv21", "p010le", "p016le"):
         # Biplanar 4:2:0 (VideoToolbox's AVC output). Deinterleaving the UV
         # plane in numpy is a strided gather — ~5.7ms/frame at HiDPI, enough
         # to blow the frame budget and stutter. libswscale does the same
@@ -179,31 +186,48 @@ def _av_frame_to_tile(
         if reformatter_holder[0] is None:
             from av.video.reformatter import VideoReformatter
             reformatter_holder[0] = VideoReformatter()
-        frame = reformatter_holder[0].reformat(frame, format="yuv420p")
+        target = {"p010le": "yuv420p10le", "p016le": "yuv420p16le"}.get(fmt, "yuv420p")
+        frame = reformatter_holder[0].reformat(frame, format=target)
         fmt = frame.format.name
         width = frame.width
         height = frame.height
 
-    if fmt in ("yuv420p", "yuvj420p"):
+    planar_420 = {"yuv420p", "yuvj420p"} | {f"yuv420p{d}{suffix}" for d in (9, 10, 12, 14, 16) for suffix in ("le", "msble")}
+    planar_444 = {"yuv444p", "yuvj444p"} | {f"yuv444p{d}{suffix}" for d in (9, 10, 12, 14, 16) for suffix in ("le", "msble")}
+
+    def plane_bytes(plane):
+        # NVDEC's 10/12-bit 4:4:4 surfaces can download as yuv444p10msble:
+        # samples occupy the high bits of each 16-bit word. Canonicalize the
+        # alignment without quantizing, retaining the original padded stride.
+        if fmt.endswith("msble"):
+            import numpy as np
+            shift = 16 - frame.format.components[0].bits
+            return (np.frombuffer(plane, dtype="<u2") >> shift).tobytes()
+        return bytes(plane)
+    if fmt in planar_420:
         yp, up, vp = frame.planes
         return TileFrame(
-            y=bytes(yp), u=bytes(up), v=bytes(vp),
+            y=plane_bytes(yp), u=plane_bytes(up), v=plane_bytes(vp),
             width=width, height=height,
             y_stride=yp.line_size,
             uv_stride=up.line_size,
             chroma_width=width // 2,
             chroma_height=height // 2,
+            bit_depth=frame.format.components[0].bits,
+            **metadata,
         ), had_error
 
-    if fmt in ("yuv444p", "yuvj444p"):
+    if fmt in planar_444:
         yp, up, vp = frame.planes
         return TileFrame(
-            y=bytes(yp), u=bytes(up), v=bytes(vp),
+            y=plane_bytes(yp), u=plane_bytes(up), v=plane_bytes(vp),
             width=width, height=height,
             y_stride=yp.line_size,
             uv_stride=up.line_size,
             chroma_width=width,
             chroma_height=height,
+            bit_depth=frame.format.components[0].bits,
+            **metadata,
         ), had_error
 
     log.warning("unsupported decoded frame format: %s", fmt)

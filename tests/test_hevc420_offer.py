@@ -26,6 +26,14 @@ def _fields(data):
 
 class Hevc420OfferTests(unittest.TestCase):
     @patch.dict(os.environ, {"ISS_VIDEO_CODEC": "hevc", "ISS_HEVC_CHROMA": "444"})
+    def test_hdr_offer_includes_reference_hdr_mode(self):
+        video, _ = offers.create_offers(hdr=True)
+        blob = _fields(zlib.decompress(plistlib.loads(video)["avcMediaStreamNegotiatorMediaBlob"]))
+        settings = _fields(blob[5][0])
+        self.assertEqual(settings[9], [9])  # SDR mode 0 + reference HDR mode 3
+        self.assertTrue(settings[8][0] & (1 << 5))  # xf44: 10-bit full-range 4:4:4
+
+    @patch.dict(os.environ, {"ISS_VIDEO_CODEC": "hevc", "ISS_HEVC_CHROMA": "444"})
     def test_offer_excludes_444_without_changing_codec_bank(self):
         original = _fields(_fields(offers._build_mediablob(7, 1, 1))[5][0])
         os.environ["ISS_HEVC_CHROMA"] = "420"
@@ -102,6 +110,7 @@ class Hevc420OfferTests(unittest.TestCase):
         decoder._hw_verified = False
         decoder._hw_name = "d3d11va"
         decoder._hw_no_fallback = True
+        decoder._codec = None
         decoder._pts_to_tile = {}
         decoder._pts_submit_t = {}
         frame = SimpleNamespace(format=SimpleNamespace(name="nv12"), pts=42)

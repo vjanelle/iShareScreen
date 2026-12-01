@@ -198,7 +198,7 @@ _AUDIO_F4_ON = 24191
 _AUDIO_F4_OFF = 1000
 
 
-def _build_video_description(mode: int, session_id: int) -> bytes:
+def _build_video_description(mode: int, session_id: int, *, hdr: bool = False) -> bytes:
     """Build video settings independently of audio capabilities."""
     # Codec selection is consulted before building the banks because the
     # bank that yields AVC uses the HEVC-labelled parameter string (Apple's
@@ -206,6 +206,8 @@ def _build_video_description(mode: int, session_id: int) -> bytes:
     # removed from that string as well as from structured field 7.
     _codec = _os.environ.get("ISS_VIDEO_CODEC", "both").lower()
     hevc420 = _codec == "hevc" and hevc_chroma() == "420"
+    if hdr and (_codec == "avc" or not (video_pixel_formats() & (1 << 5))):
+        raise ValueError("HDR requires HEVC 10-bit 4:4:4; select HEVC with ISS_HEVC_CHROMA=444")
     ltrp_on = _ltrp_enabled_for_codec(_codec)
     hevc_params = _HEVC_PARAMS_LTR if ltrp_on else _HEVC_PARAMS_NO_LTR
     res_entry = _field_varint(1, 1) + _field_varint(2, 1) + _field_varint(3, 50115) + _field_varint(4, 0)
@@ -266,22 +268,24 @@ def _build_video_description(mode: int, session_id: int) -> bytes:
         + _codec_banks
         + _field_varint(6, _tiles_per_frame) + _field_varint(7, 1 if ltrp_on else 0)
         + _field_varint(8, 63 if _codec == "avc" else video_pixel_formats())
-        + _field_varint(9, 1) + _field_varint(12, 1)
+        # F5.f9 is an HDR-mode bitmap, not a boolean. Mode 0 is SDR;
+        # mode 3 is reference HDR and requires the xf44 pixel format.
+        + _field_varint(9, 9 if hdr else 1) + _field_varint(12, 1)
     )
     return desc
 
 
 def _build_mediablob(
-    mode: int, session_id: int, timestamp: int, *, audio_enabled: bool = True,
+    mode: int, session_id: int, timestamp: int, *, audio_enabled: bool = True, hdr: bool = False,
 ) -> bytes:
     """Build the MediaBlob protobuf. modes 7/9 = video, mode 8 = audio. Output
     matches Apple's createOffer modulo the dynamic fields. `audio_enabled`
     only affects mode 8: when False, field4 uses an empirically silent mask.
     The flag-to-codec mapping is not yet established."""
     if mode == 7:
-        desc_field = _field_bytes(5, _build_video_description(mode, session_id))
+        desc_field = _field_bytes(5, _build_video_description(mode, session_id, hdr=hdr))
     elif mode == 9:
-        desc_field = _field_bytes(5, _build_video_description(mode, session_id))
+        desc_field = _field_bytes(5, _build_video_description(mode, session_id, hdr=hdr))
     elif mode == 8:
         # Independent RE names F4 payloadFlags and F5 secondaryFlags. Apple's
         # VCMediaNegotiationBlobAudioSettings exposes both properties. Earlier
@@ -326,7 +330,7 @@ def _build_mediablob(
     )
 
 
-def create_offers(*, audio_enabled: bool = True) -> tuple[bytes, bytes]:
+def create_offers(*, audio_enabled: bool = True, hdr: bool = False) -> tuple[bytes, bytes]:
     """Generate fresh (video, audio) offer plists. Each call produces a new
     session_id, timestamp, and CallID UUID. `audio_enabled=False` builds an
     audio offer that negotiates the stream (the daemon requires the section)
@@ -336,7 +340,7 @@ def create_offers(*, audio_enabled: bool = True) -> tuple[bytes, bytes]:
         session_id = secrets.randbits(32)
         timestamp = time.time_ns()
         blob = _build_mediablob(
-            mode, session_id, timestamp, audio_enabled=audio_enabled)
+            mode, session_id, timestamp, audio_enabled=audio_enabled, hdr=hdr)
         plist = {
             "avcMediaStreamOptionRemoteEndpointInfo": _REMOTE_ENDPOINT_INFO,
             "avcMediaStreamNegotiatorMode": mode,

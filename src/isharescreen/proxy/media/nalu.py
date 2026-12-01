@@ -27,6 +27,17 @@ NAL_FRAGMENTATION = 49
 IDR_RANGE = range(16, 22)
 
 
+def sort_rtp_packets(group):
+    """Order (sequence, marker, payload) packets across a 16-bit wrap."""
+    packets = sorted(group, key=lambda item: item[0])
+    if len(packets) < 2 or packets[-1][0] - packets[0][0] <= 0x8000:
+        return packets
+    gaps = [((packets[(i + 1) % len(packets)][0] - packet[0]) & 0xffff, i)
+            for i, packet in enumerate(packets)]
+    start = (max(gaps)[1] + 1) % len(packets)
+    return packets[start:] + packets[:start]
+
+
 def reassemble_group(payloads: Iterable[bytes], *, has_donl: bool = True) -> list[bytes]:
     """Turn the RTP payloads belonging to one timestamp group into clean
     NALUs. Handles AP, FU, and single-NAL packets with Apple's DONL
