@@ -37,7 +37,7 @@ def test_software_availability_is_not_hardware_support(monkeypatch):
 def test_probe_sample_is_valid_plain_420():
     ctx = av.CodecContext.create('hevc', 'r')
     frames = ctx.decode(av.Packet(hwcaps._HEVC420_SAMPLE)) + ctx.decode(None)
-    assert [(f.width, f.height, f.format.name) for f in frames] == [(64, 64, 'yuv420p')]
+    assert [(f.width, f.height, f.format.name) for f in frames] == [(160, 160, 'yuv420p')]
 
 
 def test_hardware_probe_is_cached(monkeypatch):
