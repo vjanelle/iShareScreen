@@ -11,6 +11,7 @@ obj/
 .vscode/
 tools/*
 !tools/dissector/
+!tools/kitty_video_demo.py
 *.pcap
 *.pcapng
 *.key
