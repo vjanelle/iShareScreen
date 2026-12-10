@@ -11,6 +11,7 @@ from __future__ import annotations
 import dataclasses
 import logging
 import os
+import statistics
 import sys
 import threading
 import time
@@ -23,6 +24,7 @@ from rendercanvas.glfw import RenderCanvas
 from ...proxy.protocol.negotiation import AdvertiseDims
 from ...proxy.session import Session, SessionConfig
 from .audio_sink import make_audio_sink
+from .color import HDR_UNORM_FEATURE
 from .gpu import Renderer
 from .keymap import GLFW_KEY_TO_X11, glfw_button_to_rfb_bit
 
@@ -96,8 +98,6 @@ _MIN_ADVERTISE_W = 640
 # fast flick accumulates enough px to feel like it works.
 _WHEEL_MULT = 12.0
 _MIN_ADVERTISE_H = 480
-_MAX_ADVERTISE_W = 1920  # server backing 3840 / mode-table ratio 2
-_MAX_ADVERTISE_H = 1080
 
 
 def _even(n: int) -> int:
@@ -129,12 +129,10 @@ def _auto_advertise_dims() -> tuple[int, int]:
         log.warning("monitor auto-detect failed (%s); falling back to 1280x800", e)
     if ww <= 0 or wh <= 0:
         ww, wh = 1280, 800
-    # Clamp to the same cap the resize path uses (_MAX_ADVERTISE). On a
-    # large monitor an un-clamped 0.85×work-area would build a 0x1d whose
-    # scaled mode-table rows exceed the advertised max_width/height, which
-    # the server answers with a degenerate fallback canvas.
-    w = max(_MIN_ADVERTISE_W, min(_even(int(ww * 0.85)), _MAX_ADVERTISE_W))
-    h = max(_MIN_ADVERTISE_H, min(_even(int(wh * 0.85)), _MAX_ADVERTISE_H))
+    # _resolve_hidpi_request applies the host ceiling at the selected scale,
+    # preserving the work area's aspect ratio when it has to shrink.
+    w = _even(int(ww * 0.85))
+    h = _even(int(wh * 0.85))
     return w, h
 
 
@@ -444,7 +442,9 @@ def run(
         power_preference="high-performance",
         force_fallback_adapter=_gpu_fallback,
     )
-    device = adapter.request_device_sync()
+    hdr_unorm16 = config.hdr and HDR_UNORM_FEATURE in adapter.features
+    features = [HDR_UNORM_FEATURE] if hdr_unorm16 else []
+    device = adapter.request_device_sync(required_features=features)
     _adapter_info = adapter.info
     log.info("wgpu adapter: backend=%s type=%s device=%r vendor=%r%s",
              _adapter_info.get("backend_type"), _adapter_info.get("adapter_type"),
@@ -1334,6 +1334,12 @@ def run(
                 return
 
     _hdr_check_t = 0.0
+    profile_render = log.isEnabledFor(logging.DEBUG)
+    render_profile_start = time.perf_counter()
+    last_video_draw = None
+    upload_times = []
+    video_draw_times = []
+    video_draw_gaps = []
     while time.monotonic() < deadline:
         glfw.poll_events()
         _apply_pending_cursor()
@@ -1439,9 +1445,11 @@ def run(
         session.wait_for_fresh_tile(timeout=_FRESH_TILE_WAIT_S)
 
         # Drain fresh decoded frames + upload.
+        if profile_render:
+            upload_start = time.perf_counter()
         any_fresh = False
         for ti in range(num_tiles):
-            tf = session.get_frame(ti)
+            tf = session.get_frame(ti, preserve_msb=hdr_unorm16)
             if tf is None:
                 continue
             first_seen[ti] = True
@@ -1463,6 +1471,12 @@ def run(
             sv.cursor != sv.last_drawn for sv in secondaries)
         if ((any_fresh or cursor_moved or _sec_moved or _cursor_dirty["v"])
                 and any(first_seen)):
+            if profile_render and any_fresh:
+                draw_start = time.perf_counter()
+                upload_times.append((draw_start - upload_start) * 1000)
+                if last_video_draw is not None:
+                    video_draw_gaps.append((draw_start - last_video_draw) * 1000)
+                last_video_draw = draw_start
             if display_all:
                 # Draw each window with its own crop. Every draw callback
                 # (primary draw_callback and each secondary draw2) self-asserts
@@ -1474,8 +1488,29 @@ def run(
                     sv.last_drawn = sv.cursor
             else:
                 window.force_draw()
+            if profile_render and any_fresh:
+                video_draw_times.append((time.perf_counter() - draw_start) * 1000)
             _last_drawn_cursor = cursor
             _cursor_dirty["v"] = False
+
+        if profile_render:
+            now = time.perf_counter()
+            elapsed = now - render_profile_start
+            if elapsed >= 2.0:
+                if len(video_draw_gaps) >= 2:
+                    timings = (upload_times, video_draw_times, video_draw_gaps)
+                    p95 = [statistics.quantiles(samples, n=20, method="inclusive")[-1]
+                           for samples in timings]
+                    log.debug(
+                        "render profile: video_draws=%.1f/s p95_ms prepare_upload=%.1f "
+                        "force_draw=%.1f draw_interval=%.1f",
+                        len(video_draw_times) / elapsed, *p95,
+                    )
+                render_profile_start = now
+                last_video_draw = None
+                upload_times.clear()
+                video_draw_times.clear()
+                video_draw_gaps.clear()
 
     log.info("desktop frontend closing")
     for sv in secondaries:

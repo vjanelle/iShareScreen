@@ -25,7 +25,7 @@ import os
 
 import numpy as np
 import wgpu
-from .color import WGSL_COLOR, color_uniform, normalized_plane
+from .color import HDR_UNORM_FEATURE, WGSL_COLOR, color_uniform, normalized_plane, unorm16_plane
 
 # Opt-in cursor-overlay diagnostics. Set ISS_CURSOR_DEBUG=1 to log, on a
 # throttle, why the overlay did or didn't draw each frame.
@@ -205,6 +205,7 @@ class Renderer:
     ) -> None:
         self._device = device
         self._hdr = hdr
+        self._hdr_unorm16 = hdr and HDR_UNORM_FEATURE in device.features
         self._hdr_white_nits = 80.0
         if hdr and surface_format != "rgba16float":
             raise ValueError("HDR requires an rgba16float scRGB surface")
@@ -242,8 +243,14 @@ class Renderer:
         # shader's chroma_scale, so half-res chroma sampled correctly.
         self._chroma_ratio: tuple[float, float] = (1.0, 1.0)
 
+        if self._hdr_unorm16:
+            sample_format, dtype, neutral = "16unorm", np.uint16, 32768
+        elif hdr:
+            sample_format, dtype, neutral = "16float", np.float16, 0.5
+        else:
+            sample_format, dtype, neutral = "8unorm", np.uint8, 128
         tex_kw = dict(
-            format="r16float" if hdr else wgpu.TextureFormat.r8unorm,
+            format=f"r{sample_format}",
             usage=wgpu.TextureUsage.TEXTURE_BINDING | wgpu.TextureUsage.COPY_DST,
             size=(canvas_w, canvas_h, 1),
         )
@@ -251,18 +258,17 @@ class Renderer:
         self._u_tex = device.create_texture(**tex_kw)
         self._v_tex = device.create_texture(**tex_kw)
         self._uv_tex = device.create_texture(
-            format="rg16float" if hdr else wgpu.TextureFormat.rg8unorm,
+            format=f"rg{sample_format}",
             usage=wgpu.TextureUsage.TEXTURE_BINDING | wgpu.TextureUsage.COPY_DST,
             size=(canvas_w, canvas_h, 1),
         )
         # WGPU does not guarantee initialised texture contents. On Mesa
         # i915 we observed unwritten Y/U/V regions sample as bright
         # green. Pre-fill: Y=0 + UV=128 → BT.709 full-range black.
-        dtype = np.float16 if hdr else np.uint8
         sample_bytes = 2 if hdr else 1
         zeros_y = np.zeros((canvas_h, canvas_w), dtype=dtype)
-        neutral_uv = np.full((canvas_h, canvas_w), 0.5 if hdr else 128, dtype=dtype)
-        neutral_uv2 = np.full((canvas_h, canvas_w, 2), 0.5 if hdr else 128, dtype=dtype)
+        neutral_uv = np.full((canvas_h, canvas_w), neutral, dtype=dtype)
+        neutral_uv2 = np.full((canvas_h, canvas_w, 2), neutral, dtype=dtype)
         device.queue.write_texture(
             {"texture": self._y_tex, "origin": (0, 0, 0)}, zeros_y,
             {"offset": 0, "bytes_per_row": canvas_w * sample_bytes},
@@ -281,7 +287,7 @@ class Renderer:
         )
         log.info(
             "renderer: %s %dx%d (%.1f MB) — pre-cleared to black",
-            "FP16 YUV → linear scRGB HDR" if hdr else "Y r8 + (U,V r8 | UV rg8)",
+            f"{sample_format} YUV → linear scRGB HDR" if hdr else "Y r8 + (U,V r8 | UV rg8)",
             canvas_w, canvas_h, 5 * sample_bytes * canvas_w * canvas_h / 1e6,
         )
 
@@ -330,7 +336,7 @@ class Renderer:
         ) if hdr else None
         if hdr:
             device.queue.write_buffer(self._color_buffer, 0,
-                np.array([0, 1, 0.5, 1, 0.2126, 0.0722, 1, 1, 1, 0, 0, 0], dtype=np.float32))
+                np.array([0, 1, 0.5, 1, 0.2126, 0.0722, 1, 1, 1, 1, 0, 0], dtype=np.float32))
         self._last_color = None
         self._last_signal = None
 
@@ -460,7 +466,7 @@ class Renderer:
             raise ValueError("HDR white level must be between 40 and 1000 nits")
         self._hdr_white_nits = float(white_nits)
         self._device.queue.write_buffer(self._color_buffer, 32,
-            np.array([white_nits / 80.0, 0, 0, 0], dtype=np.float32))
+            np.array([white_nits / 80.0], dtype=np.float32))
         self._last_color = None
 
     def _ensure_biplanar(self) -> None:
@@ -544,7 +550,7 @@ class Renderer:
         self._dbg_tiles[tile_index] = (w, tile.height, slot_height, origin_y, rows)
 
         if self._hdr:
-            signal = color_uniform(tile, self._hdr_white_nits).tobytes()
+            signal = color_uniform(tile, self._hdr_white_nits, unorm16=self._hdr_unorm16).tobytes()
             if signal != self._last_color:
                 self._device.queue.write_buffer(self._color_buffer, 0, signal)
                 self._last_color = signal
@@ -553,24 +559,17 @@ class Renderer:
                 log.info("HDR signal: depth=%d range=%d matrix=%d primaries=%d transfer=%d → scRGB",
                          tile.bit_depth, tile.color_range, tile.colorspace,
                          tile.color_primaries, tile.color_trc)
-            y = normalized_plane(tile.y, tile.y_stride, w, tile.height, tile.bit_depth)
-            self._device.queue.write_texture(
-                {"texture": self._y_tex, "origin": origin}, np.ascontiguousarray(y[:rows]),
-                {"bytes_per_row": w * 2}, (w, rows, 1),
-            )
             cw, ch = tile.chroma_width, tile.chroma_height
             chroma_origin_y = origin_y * ch // tile.height
             chroma_rows = min(ch, max(0, self._h - chroma_origin_y))
-            buffers = ((self._uv_tex, tile.u, cw * 2),) if tile.v is None else (
-                (self._u_tex, tile.u, cw), (self._v_tex, tile.v, cw),
+            chroma = ((self._uv_tex, tile.u, 2),) if tile.v is None else (
+                (self._u_tex, tile.u, 1), (self._v_tex, tile.v, 1),
             )
-            for texture, data, plane_w in buffers:
-                values = normalized_plane(data, tile.uv_stride, plane_w, ch, tile.bit_depth)
-                self._device.queue.write_texture(
-                    {"texture": texture, "origin": (0, chroma_origin_y, 0)},
-                    np.ascontiguousarray(values[:chroma_rows]),
-                    {"bytes_per_row": plane_w * 2}, (cw, chroma_rows, 1),
-                )
+            self._upload_hdr_plane(self._y_tex, tile.y, tile.y_stride, origin_y,
+                                   w, tile.height, rows, 1, tile)
+            for texture, data, channels in chroma:
+                self._upload_hdr_plane(texture, data, tile.uv_stride, chroma_origin_y,
+                                       cw, ch, chroma_rows, channels, tile)
             return
 
         y = np.frombuffer(tile.y, dtype=np.uint8)
@@ -657,6 +656,24 @@ class Renderer:
         rx = max(0, min(rx, cw)); ry = max(0, min(ry, ch))
         rw = max(1, min(rw, cw - rx)); rh = max(1, min(rh, ch - ry))
         return (rx, ry, rw, rh)
+
+    def _upload_hdr_plane(self, texture, data, stride, origin_y, width, height, rows, channels, tile):
+        if rows <= 0:
+            return
+        if self._hdr_unorm16 and tile.samples_msb_aligned:
+            # NVDEC already produced the texture's sample layout. Supply its
+            # padded row stride so wgpu can read the decoder buffer directly.
+            upload = data
+        else:
+            prepare_plane = unorm16_plane if self._hdr_unorm16 else normalized_plane
+            if tile.samples_msb_aligned:
+                data = np.frombuffer(data, dtype="<u2") >> (16 - tile.bit_depth)
+            upload = prepare_plane(data, stride, width * channels, height, tile.bit_depth)[:rows]
+            stride = width * channels * 2
+        self._device.queue.write_texture(
+            {"texture": texture, "origin": (0, origin_y, 0)}, upload,
+            {"bytes_per_row": stride}, (width, rows, 1),
+        )
 
     def set_cursor_image(self, img) -> None:
         """Upload a new cursor pixmap (`_CursorImage`: RGBA8888 + hotspot) as

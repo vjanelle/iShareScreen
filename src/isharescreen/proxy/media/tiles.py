@@ -25,22 +25,23 @@ class TileFrame:
       consumer wants to skip the deinterleave; not currently produced by
       the FFmpeg decoder (it always emits planar).
     """
-    y: bytes
-    u: bytes
-    v: bytes | None
+    y: bytes | memoryview
+    u: bytes | memoryview
+    v: bytes | memoryview | None
     width: int
     height: int
     y_stride: int
     uv_stride: int
     chroma_width: int
     chroma_height: int
-    # Planar >8-bit samples are little-endian, least-significant-bit aligned.
+    # Planar >8-bit samples are little-endian. By default they are right-aligned.
     # FFmpeg AVColor* enum values survive hardware frame downloads unchanged.
     bit_depth: int = 8
     color_range: int = 2
     colorspace: int = 1
     color_primaries: int = 1
     color_trc: int = 1
+    samples_msb_aligned: bool = False
 
     @property
     def is_nv12_passthrough(self) -> bool:

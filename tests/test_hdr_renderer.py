@@ -5,7 +5,7 @@ import numpy as np
 import pytest
 
 from isharescreen.proxy.media.tiles import TileFrame
-from isharescreen.frontend.desktop.color import normalized_plane
+from isharescreen.frontend.desktop.color import HDR_UNORM_FEATURE, normalized_plane
 
 
 def test_normalization_preserves_stride_and_ten_bit_steps():
@@ -15,31 +15,46 @@ def test_normalization_preserves_stride_and_ten_bit_steps():
                                np.array([[512, 513], [514, 515]]) / 1023, atol=0.00025)
 
 
-@pytest.fixture(scope="module")
-def device():
+@pytest.fixture(scope="module", params=[False, True], ids=["fp16", "unorm16"])
+def device(request):
     if os.environ.get("ISS_TEST_GPU") != "1":
         pytest.skip("set ISS_TEST_GPU=1 for actual GPU HDR verification")
     import wgpu
-    return wgpu.gpu.request_adapter_sync(power_preference="high-performance").request_device_sync()
+    adapter = wgpu.gpu.request_adapter_sync(power_preference="high-performance")
+    features = []
+    if request.param:
+        if HDR_UNORM_FEATURE not in adapter.features:
+            pytest.skip("adapter lacks filterable 16-bit normalized textures")
+        features.append(HDR_UNORM_FEATURE)
+    return adapter.request_device_sync(required_features=features)
 
 
 def _render(device, ycode, *, depth=10, trc=16, primaries=9, limited=True, white_nits=80,
-            ucode=None, vcode=None, matrix=9, cursor=False):
+            ucode=None, vcode=None, matrix=9, cursor=False, msb_aligned=False):
     import wgpu
     from isharescreen.frontend.desktop.gpu import Renderer
 
     side = 16
     dtype = np.uint8 if depth == 8 else np.dtype("<u2")
-    y = np.full((side, side), ycode, dtype=dtype).tobytes()
-    u = np.full((side, side), (1 << (depth - 1)) if ucode is None else ucode, dtype=dtype).tobytes()
-    v = np.full((side, side), (1 << (depth - 1)) if vcode is None else vcode, dtype=dtype).tobytes()
-    tile = TileFrame(y, u, v, side, side, side * np.dtype(dtype).itemsize,
-                     side * np.dtype(dtype).itemsize, side, side,
+    stride = side + 4 if msb_aligned else side
+    shift = 16 - depth if msb_aligned else 0
+    neutral = 1 << (depth - 1)
+    y, u, v = (np.full((side, stride), code << shift, dtype=dtype).tobytes() for code in (
+        ycode, neutral if ucode is None else ucode, neutral if vcode is None else vcode,
+    ))
+    if msb_aligned:
+        y, u, v = memoryview(y), memoryview(u), memoryview(v)
+    stride_bytes = stride * np.dtype(dtype).itemsize
+    tile = TileFrame(y, u, v, side, side, stride_bytes, stride_bytes, side, side,
                      bit_depth=depth, color_range=1 if limited else 2,
-                     colorspace=matrix, color_primaries=primaries, color_trc=trc)
+                     colorspace=matrix, color_primaries=primaries, color_trc=trc,
+                     samples_msb_aligned=msb_aligned)
     renderer = Renderer(device, "rgba16float", side, side, hdr=True)
-    renderer.set_hdr_white_nits(white_nits)
+    assert renderer._y_tex.format == (
+        "r16unorm" if HDR_UNORM_FEATURE in device.features else "r16float"
+    )
     renderer.upload_tile(0, tile, side)
+    renderer.set_hdr_white_nits(white_nits)
     if cursor:
         from types import SimpleNamespace
         renderer.set_cursor_image(SimpleNamespace(width=2, height=2, hotspot_x=0, hotspot_y=0,
@@ -65,6 +80,12 @@ def test_pq_highlight_remains_above_sdr_white_on_gpu(device):
 
 def test_limited_range_black_is_black_on_gpu(device):
     np.testing.assert_allclose(_render(device, 64)[:3], 0, atol=0.00001)
+
+
+def test_left_aligned_padded_planes_render_like_right_aligned_planes(device):
+    expected = _render(device, 670, ucode=515, vcode=610)
+    actual = _render(device, 670, ucode=515, vcode=610, msb_aligned=True)
+    np.testing.assert_array_equal(actual, expected)
 
 
 def test_hlg_reference_peak_is_1000_nits_on_gpu(device):

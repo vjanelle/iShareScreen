@@ -7,12 +7,17 @@ display and the BT.2100 luminance-dependent system gamma of 1.2.
 """
 from __future__ import annotations
 
+from functools import lru_cache
+
 import numpy as np
 
 from ...proxy.media.tiles import TileFrame
 
 
-def color_uniform(tile: TileFrame, white_nits: float = 80.0) -> np.ndarray:
+HDR_UNORM_FEATURE = "texture-format16bit-norm"
+
+
+def color_uniform(tile: TileFrame, white_nits: float = 80.0, *, unorm16: bool = False) -> np.ndarray:
     maximum = (1 << tile.bit_depth) - 1
     step = 1 << max(0, tile.bit_depth - 8)
     if tile.color_range == 1:  # AVCOL_RANGE_MPEG: video/limited range
@@ -22,8 +27,18 @@ def color_uniform(tile: TileFrame, white_nits: float = 80.0) -> np.ndarray:
         levels = (0.0, 1.0, (1 << (tile.bit_depth - 1)) / maximum, 1.0)
     kr, kb = {5: (0.299, 0.114), 6: (0.299, 0.114),
               9: (0.2627, 0.0593), 10: (0.2627, 0.0593)}.get(tile.colorspace, (0.2126, 0.0722))
+    # UNORM textures divide left-aligned sample codes by 65535 on fetch.
+    sample_scale = 65535 / (maximum << (16 - tile.bit_depth)) if unorm16 else 1.0
     return np.array((*levels, kr, kb, tile.color_trc, tile.color_primaries,
-                     white_nits / 80.0, 0.0, 0.0, 0.0), dtype=np.float32)
+                     white_nits / 80.0, sample_scale, 0.0, 0.0), dtype=np.float32)
+
+
+@lru_cache(maxsize=8)
+def _normalized_samples(bit_depth: int) -> np.ndarray:
+    # Cover the full storage word so out-of-range codes retain the same
+    # conversion as valid samples. Keep the table small enough for CPU cache.
+    storage_values = 256 if bit_depth <= 8 else 65536
+    return (np.arange(storage_values) / ((1 << bit_depth) - 1)).astype(np.float16)
 
 
 def normalized_plane(data: bytes, stride: int, width: int, height: int,
@@ -31,7 +46,17 @@ def normalized_plane(data: bytes, stride: int, width: int, height: int,
     """Normalize padded 8/16-bit planar samples for filterable r16float upload."""
     dtype = np.uint8 if bit_depth <= 8 else np.dtype("<u2")
     samples = np.frombuffer(data, dtype=dtype).reshape(height, stride // np.dtype(dtype).itemsize)
-    return np.ascontiguousarray(samples[:, :width] / float((1 << bit_depth) - 1), dtype=np.float16)
+    # Look up the rounded FP16 values directly to avoid a float64 work array
+    # and per-pixel FP16 conversion on every upload.
+    return _normalized_samples(bit_depth)[samples[:, :width]]
+
+
+def unorm16_plane(data: bytes, stride: int, width: int, height: int,
+                  bit_depth: int) -> np.ndarray:
+    """Left-align the sample codes without rounding them to FP16 values."""
+    dtype = np.dtype(np.uint8 if bit_depth <= 8 else "<u2")
+    samples = np.frombuffer(data, dtype=dtype).reshape(height, stride // dtype.itemsize)
+    return np.left_shift(samples[:, :width], 16 - bit_depth, dtype=np.uint16)
 
 
 # Shared by planar and biplanar shaders; their binding index is substituted
@@ -46,9 +71,10 @@ struct ColorSignal {
 @group(0) @binding(COLOR_BINDING) var<uniform> C: ColorSignal;
 
 fn signal_to_scrgb(yuv: vec3<f32>) -> vec3<f32> {
-    let y = (yuv.x - C.levels.x) * C.levels.y;
-    let cb = (yuv.y - C.levels.z) * C.levels.w;
-    let cr = (yuv.z - C.levels.z) * C.levels.w;
+    let signal = yuv * C.display.y;
+    let y = (signal.x - C.levels.x) * C.levels.y;
+    let cb = (signal.y - C.levels.z) * C.levels.w;
+    let cr = (signal.z - C.levels.z) * C.levels.w;
     let kr = C.encoding.x;
     let kb = C.encoding.y;
     let kg = 1.0 - kr - kb;

@@ -34,6 +34,21 @@ def test_ten_bit_samples_are_not_quantized_to_eight_bits():
     np.testing.assert_array_equal(actual[0, :18], np.arange(18) + 512)
 
 
+def test_extraction_can_preserve_nvdec_sample_alignment():
+    frame = av.VideoFrame(18, 16, "yuv444p10msble")
+    for plane in frame.planes:
+        data = np.full((plane.height, plane.line_size // 2), 723 << 6, dtype="<u2")
+        plane.update(data.tobytes())
+
+    aligned, _ = _av_frame_to_tile(frame, [None], set(), preserve_msb=True)
+    canonical, _ = _av_frame_to_tile(frame, [None], set())
+    del frame
+    assert aligned.samples_msb_aligned and not canonical.samples_msb_aligned
+    assert isinstance(aligned.y, memoryview) and aligned.y.readonly
+    assert np.frombuffer(aligned.y, dtype="<u2")[0] == 723 << 6
+    assert np.frombuffer(canonical.y, dtype="<u2")[0] == 723
+
+
 @pytest.mark.skipif(os.environ.get("ISS_TEST_GPU") != "1", reason="requires actual CUDA decoding")
 def test_nvdec_preserves_pq_metadata_and_high_precision_samples():
     from av.codec.hwaccel import HWAccel

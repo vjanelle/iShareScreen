@@ -666,15 +666,21 @@ class Session:
 
     # ── public consumer API ──────────────────────────────────────────
 
-    def get_frame(self, tile_idx: int) -> Optional[TileFrame]:
+    def get_frame(self, tile_idx: int, *, preserve_msb: bool = False) -> Optional[TileFrame]:
         """Latest decoded frame for `tile_idx`, or None if no new frame
-        since the last call (or the gate blocked the latest)."""
+        since the last call (or the gate blocked the latest).
+
+        Consumers that upload left-aligned HEVC samples directly can opt into
+        receiving the original decoded planes when such samples are available.
+        """
         if self._decoder is None:
             return None
         if not 0 <= tile_idx < self.num_tiles:
             raise ValueError(
                 f"tile_idx {tile_idx} out of range [0, {self.num_tiles})"
             )
+        if preserve_msb and isinstance(self._decoder, HevcDecoder):
+            return self._decoder.get_frame(tile_idx, preserve_msb=True)
         return self._decoder.get_frame(tile_idx)
 
     def wait_for_fresh_tile(self, timeout: float = 0.033) -> bool:

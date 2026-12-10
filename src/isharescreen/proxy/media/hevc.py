@@ -477,7 +477,7 @@ class HevcDecoder:
 
     # -- consumer API --------------------------------------------------
 
-    def get_frame(self, tile_idx: int) -> Optional[TileFrame]:
+    def get_frame(self, tile_idx: int, *, preserve_msb: bool = False) -> Optional[TileFrame]:
         """Return the latest decoded frame for `tile_idx`, or None.
 
         Returns None when (a) there's no new frame since the last call,
@@ -504,7 +504,7 @@ class HevcDecoder:
             return None
 
         tile_frame, had_decode_error = _av_frame_to_tile(
-            frame, self._reformatter, self._seen_fmts,
+            frame, self._reformatter, self._seen_fmts, preserve_msb=preserve_msb,
         )
         with slot.lock:
             slot.last_evaluated_count = count

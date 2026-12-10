@@ -60,6 +60,18 @@ def test_auto_advertise_defers_to_frontend():
 
 # ── Fix 2/3: frontend resolution + logical window sizing ─────────────
 
+@pytest.mark.parametrize(
+    "mode,expected", [("off", (2924, 1224, 1)), ("on", (1920, 802, 2))]
+)
+def test_initial_auto_resolution_on_an_ultrawide_monitor(monkeypatch, mode, expected):
+    app = pytest.importorskip("isharescreen.frontend.desktop.app")
+    monkeypatch.setattr(app.glfw, "init", lambda: True)
+    monkeypatch.setattr(app.glfw, "get_primary_monitor", lambda: object())
+    monkeypatch.setattr(app.glfw, "get_monitor_workarea", lambda _monitor: (0, 0, 3440, 1440))
+
+    assert app._resolve_hidpi_request(mode, *app._auto_advertise_dims()) == expected
+
+
 def test_resolve_hidpi_request_auto_matches_local_display():
     app = pytest.importorskip("isharescreen.frontend.desktop.app")
     # Non-Retina client (scale 1) → 1× backing, logical size unchanged.

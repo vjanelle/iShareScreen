@@ -126,6 +126,7 @@ def _av_frame_to_tile(
     frame: av.VideoFrame,
     reformatter_holder: list[Optional[av.video.reformatter.VideoReformatter]],
     seen_fmts: set[str],
+    *, preserve_msb: bool = False,
 ) -> tuple[Optional[TileFrame], bool]:
     """Convert an `av.VideoFrame` to our `TileFrame`.
 
@@ -195,11 +196,16 @@ def _av_frame_to_tile(
     planar_420 = {"yuv420p", "yuvj420p"} | {f"yuv420p{d}{suffix}" for d in (9, 10, 12, 14, 16) for suffix in ("le", "msble")}
     planar_444 = {"yuv444p", "yuvj444p"} | {f"yuv444p{d}{suffix}" for d in (9, 10, 12, 14, 16) for suffix in ("le", "msble")}
 
+    msb_aligned = fmt.endswith("msble")
+    native_alignment = msb_aligned and preserve_msb
+
     def plane_bytes(plane):
         # NVDEC's 10/12-bit 4:4:4 surfaces can download as yuv444p10msble:
         # samples occupy the high bits of each 16-bit word. Canonicalize the
         # alignment without quantizing, retaining the original padded stride.
-        if fmt.endswith("msble"):
+        if native_alignment:
+            return memoryview(plane).toreadonly()
+        if msb_aligned:
             import numpy as np
             shift = 16 - frame.format.components[0].bits
             return (np.frombuffer(plane, dtype="<u2") >> shift).tobytes()
@@ -214,6 +220,7 @@ def _av_frame_to_tile(
             chroma_width=width // 2,
             chroma_height=height // 2,
             bit_depth=frame.format.components[0].bits,
+            samples_msb_aligned=native_alignment,
             **metadata,
         ), had_error
 
@@ -227,6 +234,7 @@ def _av_frame_to_tile(
             chroma_width=width,
             chroma_height=height,
             bit_depth=frame.format.components[0].bits,
+            samples_msb_aligned=native_alignment,
             **metadata,
         ), had_error
 
