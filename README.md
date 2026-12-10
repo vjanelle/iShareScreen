@@ -73,9 +73,10 @@ host/account and password saved by the connect window:
 uv run --no-sync iss --saved-credentials --frontend desktop --verbose
 ```
 
-For development, `make run-debug` runs a foreground desktop session using
-saved credentials and DEBUG logging. It defaults to `HOST=macbook-pro`;
-override the host or pass session options with `ARGS`.
+For development, `make run-debug` opens the connection screen and enables DEBUG
+logging for sessions started there. To connect immediately with saved credentials,
+pass `HOST=mac.local` on the command line. To connect to the last saved host, pass
+`HOST=` explicitly. Pass additional options for a direct session with `ARGS`.
 
 Windows HDR uses HEVC 10-bit 4:4:4 decoding (including NVIDIA NVDEC), preserves
 the stream's color metadata, and presents linear scRGB through a D3D12 FP16
@@ -83,7 +84,7 @@ surface. Enable HDR for the viewer's monitor in Windows display settings and
 select HDR in the native connect window, or run:
 
 ```powershell
-make run-debug ARGS="--hdr"
+make run-debug HOST=mac.local ARGS="--hdr"
 ```
 
 Desktop white follows the monitor's Windows SDR brightness setting, including
@@ -232,6 +233,12 @@ On Linux and Windows, opens the native Qt connection form and diagnostics
 dashboard. Video streams in a separate native window. Connection settings
 pre-fill the form on the next launch. Passwords are saved only when requested,
 in the Linux desktop keyring or Windows Credential Manager.
+The native app asks once whether to check GitHub for new releases. If enabled,
+it checks at startup and shows the available version. Choose **Skip This
+Version** to hide its startup notice while keeping notices for future releases.
+Uncheck **Help → Check for Updates
+Automatically** to turn off automatic checks. **Help → Check for Updates** runs
+a manual check, including for a skipped version.
 Ctrl-C in the launching terminal stops the active viewer worker and exits
 the native application cleanly.
 

@@ -50,7 +50,8 @@ def _connect_control(socket_path: str) -> socket.socket:
         raise
 
 
-def _worker_arguments(values: ConnectFormValues, socket_path: str, log_path: str) -> list[str]:
+def _worker_arguments(values: ConnectFormValues, socket_path: str, log_path: str,
+                      *, verbose: bool = False) -> list[str]:
     """Translate saved UI preferences to the CLI's supported arguments."""
     args = [
         "--host", values.host.strip(), "-u", values.user.strip(),
@@ -75,6 +76,8 @@ def _worker_arguments(values: ConnectFormValues, socket_path: str, log_path: str
         args.append("--share-console")
     if values.alt_session:
         args.append("--alt-session")
+    if verbose:
+        args.append("--verbose")
     return args
 
 
@@ -117,8 +120,9 @@ class NativeSession(QObject):
     finished = Signal(int)
     choice_requested = Signal(str, object, object)
 
-    def __init__(self, parent: QObject | None = None):
+    def __init__(self, parent: QObject | None = None, *, verbose: bool = False):
         super().__init__(parent)
+        self._verbose = verbose
         self._proc: subprocess.Popen[str] | None = None
         self._ctrl: socket.socket | None = None
         self._ctrl_lock = threading.Lock()
@@ -160,7 +164,7 @@ class NativeSession(QObject):
             env["ISS_SESSION_CHOICE_URL"] = f"http://127.0.0.1:{port}/session-choice"
         command = _worker_command(
             sys.executable,
-            _worker_arguments(values, socket_path, log_path),
+            _worker_arguments(values, socket_path, log_path, verbose=self._verbose),
             frozen=bool(getattr(sys, "frozen", False)),
         )
         creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if sys.platform == "win32" else 0

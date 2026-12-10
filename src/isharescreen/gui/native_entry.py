@@ -31,7 +31,10 @@ def main(argv: list[str] | None = None) -> int:
     from .native_connect import ConnectWindow
     from .native_session import NativeSession
 
-    app = QApplication(argv or sys.argv)
+    app_args = argv or sys.argv
+    verbose_flags = {"-v", "--verbose"}
+    verbose = any(arg in verbose_flags for arg in app_args[1:])
+    app = QApplication([app_args[0], *(arg for arg in app_args[1:] if arg not in verbose_flags)])
     app.setApplicationName("iShareScreen")
     app.setOrganizationName("iShareScreen")
     if sys.platform.startswith("linux"):
@@ -39,11 +42,17 @@ def main(argv: list[str] | None = None) -> int:
     app.setQuitOnLastWindowClosed(True)
     app.setStyle("Fusion")
     app.setStyleSheet(_APP_STYLE)
-    controller = _NativeController(ConnectWindow(), NativeSession())
+    controller = _NativeController(ConnectWindow(), NativeSession(verbose=verbose))
     controller.connect_window.show()
-    if sys.platform.startswith("linux"):
-        from .appimage_install import offer_install
-        QTimer.singleShot(0, lambda: offer_install(controller.connect_window))
+
+    def show_startup_prompts() -> None:
+        if sys.platform.startswith("linux"):
+            from .appimage_install import offer_install
+            offer_install(controller.connect_window)
+        if not controller._shutting_down and controller.connect_window.isVisible():
+            controller.connect_window.check_for_updates_on_startup()
+
+    QTimer.singleShot(0, show_startup_prompts)
     app.aboutToQuit.connect(controller.shutdown)
     # Qt's native event loop can stay in C++ indefinitely while idle. Give
     # Python regular turns to dispatch terminal signals, without raising a

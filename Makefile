@@ -1,6 +1,5 @@
 UV ?= uv
 PREFIX ?= $(HOME)/.local
-HOST ?= macbook-pro
 
 .PHONY: all help setup install test run-debug dist appimage msi check-appimage-deps
 
@@ -23,7 +22,7 @@ help:
 		'make setup     Sync the uv environment with build and test dependencies' \
 		'make install   Build and install the AppImage to $(PREFIX)/bin' \
 		'make test      Run the test suite' \
-		'make run-debug Run desktop session in foreground with DEBUG logs (HOST=macbook-pro, ARGS=...)' \
+		'make run-debug Open the connect screen with DEBUG logs (set HOST explicitly for a direct connection)' \
 		'make dist      Build Python distributions and the native platform package' \
 		'make appimage  Build the Linux AppImage' \
 		'make msi       Build the Windows EXE and MSI' \
@@ -43,8 +42,11 @@ install: appimage
 test:
 	QT_QPA_PLATFORM=$${QT_QPA_PLATFORM:-offscreen} $(UV) run --no-sync python -m pytest
 
+ifeq ($(origin HOST),command line)
+run-debug: _RUN_DEBUG_CONNECTION = --host "$(HOST)" --saved-credentials --frontend desktop
+endif
 run-debug:
-	$(UV) run --no-sync iss --host "$(HOST)" --saved-credentials --frontend desktop --verbose $(ARGS)
+	$(UV) run --no-sync iss --verbose $(_RUN_DEBUG_CONNECTION) $(ARGS)
 
 ifeq ($(OS),Windows_NT)
 dist: setup

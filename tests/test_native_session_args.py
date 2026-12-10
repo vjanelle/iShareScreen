@@ -30,6 +30,11 @@ def test_worker_arguments_force_native_frontend_and_keep_password_off_argv():
     assert "--no-audio" not in args and "--no-curtain" not in args
 
 
+def test_worker_arguments_enable_debug_logging_only_when_requested():
+    assert "--verbose" not in _worker_arguments(_values(), "control", "session.log")
+    assert "--verbose" in _worker_arguments(_values(), "control", "session.log", verbose=True)
+
+
 def test_worker_arguments_preserve_optional_settings():
     args = _worker_arguments(
         _values(advertise="auto", audio=False, curtain=False, hdr=True, alt_session=True, decoder="qsv-hevc444", hidpi="1.5"),

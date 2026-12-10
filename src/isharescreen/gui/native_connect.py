@@ -1,13 +1,16 @@
 """Native PySide6 connection window for Windows and Linux."""
 from __future__ import annotations
 
+import json
 import logging
+import re
 import sys
 import threading
 from pathlib import Path
 
-from PySide6.QtCore import Qt, Signal
+from PySide6.QtCore import QSettings, QSignalBlocker, Qt, QUrl, Signal
 from PySide6.QtGui import QAction
+from PySide6.QtNetwork import QNetworkAccessManager, QNetworkReply, QNetworkRequest
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
@@ -19,6 +22,7 @@ from PySide6.QtWidgets import (
     QLabel,
     QLineEdit,
     QMainWindow,
+    QMessageBox,
     QPushButton,
     QSizePolicy,
     QVBoxLayout,
@@ -26,10 +30,33 @@ from PySide6.QtWidgets import (
     QTextBrowser,
 )
 
+from .. import __version__
 from ..tui.storage import ConnectFormValues, load_last
 from . import credential_store
 
 log = logging.getLogger("iss.native.ui")
+
+_RELEASE_REPOSITORY = "vjanelle/iShareScreen"
+_RELEASES_URL = f"https://github.com/{_RELEASE_REPOSITORY}/releases"
+_LATEST_RELEASE_API = f"https://api.github.com/repos/{_RELEASE_REPOSITORY}/releases/latest"
+_AUTOMATIC_UPDATES_KEY = "updates/automaticCheck"
+_SKIPPED_VERSION_KEY = "updates/skippedVersion"
+_STABLE_VERSION = re.compile(r"v?([0-9]{1,9})\.([0-9]{1,9})\.([0-9]{1,9})")
+
+
+def _newer_release(body: bytes, current_version: str) -> str | None:
+    try:
+        release = json.loads(body)
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return None
+    if not isinstance(release, dict) or release.get("draft") or release.get("prerelease"):
+        return None
+    tag = release.get("tag_name")
+    latest = _STABLE_VERSION.fullmatch(tag) if isinstance(tag, str) else None
+    current = _STABLE_VERSION.fullmatch(current_version)
+    if latest and current and tuple(map(int, latest.groups())) > tuple(map(int, current.groups())):
+        return tag.removeprefix("v")
+    return None
 
 _RESOLUTIONS = [
     ("Auto — track viewer window", "auto"),
@@ -107,10 +134,111 @@ class ConnectWindow(QMainWindow):
         self.user.textEdited.connect(self._invalidate_identity)
         self.password.textEdited.connect(self._invalidate_credential_read)
         self.save_password.clicked.connect(self._invalidate_credential_read)
+        self._settings = QSettings("iShareScreen", "iShareScreen")
+        self._update_network = QNetworkAccessManager(self)
+        self._update_prompt: QMessageBox | None = None
+        self._update_reply: QNetworkReply | None = None
+        self._manual_update_check = False
+        self._offered_update: str | None = None
         help_menu = self.menuBar().addMenu("&Help")
+        self._check_updates_action = help_menu.addAction("Check for Updates")
+        self._check_updates_action.triggered.connect(lambda: self._check_for_updates(manual=True))
+        self._automatic_updates = help_menu.addAction("Check for Updates Automatically")
+        self._automatic_updates.setCheckable(True)
+        self._automatic_updates.setChecked(self._settings.value(_AUTOMATIC_UPDATES_KEY, True, type=bool))
+        self._automatic_updates.toggled.connect(self._set_automatic_update_check)
+        help_menu.addSeparator()
         licenses_action = QAction("Open-source licenses", self)
         licenses_action.triggered.connect(self._show_licenses)
         help_menu.addAction(licenses_action)
+
+    def check_for_updates_on_startup(self) -> None:
+        if not self._settings.contains(_AUTOMATIC_UPDATES_KEY):
+            if self._update_prompt is None:
+                yes = QMessageBox.StandardButton.Yes
+                no = QMessageBox.StandardButton.No
+                prompt = QMessageBox(
+                    QMessageBox.Icon.Question, "Automatic Update Checks",
+                    "Check GitHub for new iShareScreen releases when the app starts?",
+                    yes | no, self,
+                )
+                prompt.button(yes).setText("Check Automatically")
+                prompt.button(no).setText("Don’t Check Automatically")
+                prompt.setDefaultButton(yes)
+                prompt.setEscapeButton(no)
+                prompt.finished.connect(self._finish_update_prompt)
+                self._update_prompt = prompt
+                prompt.open()
+            return
+        if self._automatic_updates.isChecked():
+            self._check_for_updates(manual=False)
+
+    def _finish_update_prompt(self, result: int) -> None:
+        prompt, self._update_prompt = self._update_prompt, None
+        prompt.deleteLater()
+        if result not in (QMessageBox.StandardButton.Yes, QMessageBox.StandardButton.No):
+            return
+        enabled = result == QMessageBox.StandardButton.Yes
+        with QSignalBlocker(self._automatic_updates):
+            self._automatic_updates.setChecked(enabled)
+        self._set_automatic_update_check(enabled)
+        if enabled:
+            self._check_for_updates(manual=False)
+
+    def _set_automatic_update_check(self, enabled: bool) -> None:
+        self._settings.setValue(_AUTOMATIC_UPDATES_KEY, enabled)
+        self._settings.sync()
+        if not enabled and self._update_reply is not None and not self._manual_update_check:
+            self._update_reply.abort()
+
+    def _check_for_updates(self, *, manual: bool) -> None:
+        if manual:
+            self._manual_update_check = True
+            self._skip_update.hide()
+            self._update_notice.setText("Checking for updates…")
+            self._update_notice.show()
+        if self._update_reply is None:
+            request = QNetworkRequest(QUrl(_LATEST_RELEASE_API))
+            request.setRawHeader(b"Accept", b"application/vnd.github+json")
+            request.setRawHeader(b"User-Agent", b"iShareScreen")
+            request.setTransferTimeout(5000)
+            self._update_reply = self._update_network.get(request)
+            self._update_reply.finished.connect(self._finish_update_check)
+
+    def _finish_update_check(self) -> None:
+        reply, self._update_reply = self._update_reply, None
+        manual, self._manual_update_check = self._manual_update_check, False
+        try:
+            if not manual and not self._automatic_updates.isChecked():
+                return
+            if reply.error() != QNetworkReply.NetworkError.NoError:
+                if manual:
+                    self._update_notice.setText("Could not check for updates.")
+                return
+            version = _newer_release(bytes(reply.readAll()), __version__)
+            if version:
+                skipped = version == self._settings.value(_SKIPPED_VERSION_KEY, "", type=str)
+                if skipped and not manual:
+                    return
+                self._offered_update = version
+                self._update_notice.setText(
+                    f'iShareScreen {version} is available. <a href="{_RELEASES_URL}">View releases</a>'
+                )
+                self._update_notice.show()
+                self._skip_update.setVisible(not skipped)
+            elif manual:
+                self._update_notice.setText("No newer stable release found.")
+        finally:
+            reply.deleteLater()
+
+    def _skip_offered_update(self) -> None:
+        if self._offered_update is None:
+            return
+        self._settings.setValue(_SKIPPED_VERSION_KEY, self._offered_update)
+        self._settings.sync()
+        self._offered_update = None
+        self._update_notice.hide()
+        self._skip_update.hide()
 
     def _build_ui(self) -> None:
         central = QWidget(self)
@@ -206,6 +334,19 @@ class ConnectWindow(QMainWindow):
         self.message.setObjectName("formMessage")
         self.message.setWordWrap(True)
         outer.addWidget(self.message)
+
+        self._update_notice = QLabel()
+        self._update_notice.setTextFormat(Qt.TextFormat.RichText)
+        self._update_notice.setOpenExternalLinks(True)
+        self._update_notice.setWordWrap(True)
+        self._update_notice.hide()
+        self._skip_update = QPushButton("Skip This Version")
+        self._skip_update.clicked.connect(self._skip_offered_update)
+        self._skip_update.hide()
+        update_row = QHBoxLayout()
+        update_row.addWidget(self._update_notice, 1)
+        update_row.addWidget(self._skip_update)
+        outer.addLayout(update_row)
 
         outer.addStretch(1)
         self.connect_button = QPushButton("Connect")
