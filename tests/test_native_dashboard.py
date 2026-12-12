@@ -7,6 +7,7 @@ import pytest
 pytest.importorskip("PySide6")
 
 from PySide6.QtCore import QEvent
+from PySide6.QtWidgets import QMessageBox
 
 from isharescreen.gui.native_dashboard import DashboardWindow, _queue_text, _snapshot_document, _uptime
 from isharescreen.gui.native_session import NativeSession
@@ -87,3 +88,51 @@ def test_session_choice_dialog_times_out_to_share_current_desktop(dashboard):
     assert completed.is_set()
     assert response["choice"] == "share_console"
     assert window._choice_dialogs == []
+
+
+@pytest.mark.parametrize("button,decision", [
+    (QMessageBox.StandardButton.Yes, "remember"),
+    (QMessageBox.StandardButton.No, "cancel"), (None, "cancel"),
+])
+def test_trust_prompt(dashboard, button, decision):
+    completed = threading.Event()
+    response = {}
+    dashboard._on_trust_requested("SHA256:example", completed, response)
+    box = dashboard._choice_dialogs[0]
+    assert "mac.local" in box.text()
+    assert "SHA256:example" in box.informativeText()
+    if button:
+        box.button(button).click()
+    else:
+        box.reject()
+    assert completed.is_set()
+    assert response["choice"] == decision
+    assert not dashboard._choice_dialogs
+
+
+def test_worker_requests_trust_through_native_launcher(dashboard, monkeypatch):
+    from PySide6.QtTest import QTest
+    from isharescreen.cli import _ask_host_trust
+
+    session = dashboard.session
+    session._start_choice_server()
+    try:
+        port = session._choice_server.server_address[1]
+        monkeypatch.setenv("ISS_SESSION_CHOICE_URL", f"http://127.0.0.1:{port}/session-choice")
+        monkeypatch.setenv("ISS_TRUST_TOKEN", session._trust_token)
+        result = []
+        worker = threading.Thread(target=lambda: result.append(
+            _ask_host_trust("mac.local:5900", "SHA256:a+b/c")
+        ), daemon=True)
+        worker.start()
+        for _ in range(100):
+            QTest.qWait(10)
+            if dashboard._choice_dialogs:
+                break
+        box = dashboard._choice_dialogs[0]
+        assert "SHA256:a+b/c" in box.informativeText()
+        box.button(QMessageBox.StandardButton.Yes).click()
+        worker.join(timeout=2)
+        assert result == ["remember"]
+    finally:
+        session._finish_choice_server()

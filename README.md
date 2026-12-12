@@ -153,6 +153,30 @@ Passwords are never written to JSON settings. The optional browser controller
 keeps saved passwords server-side and accepts a blank field to retrieve them.
 CLI `--password-stdin` continues to work without accessing the keyring.
 
+**Verify the Mac before connecting.** The native desktop asks you to approve the
+Screen Sharing RSA key for each new host and port. To check it independently,
+run the following command on the Mac from a checkout with the project environment
+installed and Screen Sharing enabled.
+
+```sh
+uv run --no-sync python tools/mac_fingerprint.py
+```
+
+The helper connects only to localhost on port 5900 and sends no credentials.
+Compare the entire SHA-256 fingerprint with the desktop prompt. Choose **No** on any
+difference. **Yes** saves
+the fingerprint after successful authentication. Approving without comparing
+assumes the first connection is trustworthy.
+
+An unexpected key change blocks login. After independently confirming a
+legitimate replacement, remove only the file named in the error and reconnect.
+For unattended desktop sessions use a remembered key or pass the verified
+`--host-fingerprint SHA256:…` value. This flag cannot override an existing pin.
+
+All clients now verify the Mac's SRP proof and stop on authentication failure.
+Only use the explicit CLI option `--auth nonsrp` for a legacy host that needs
+RSA1+AES authentication. That mode lacks SRP mutual authentication.
+
 Audio uses the bundled PyAV plain AAC-ELD decoder by default. Optional host
 packages: `libfdk-aac2` for the alternative AAC-ELD-SBR decoder,
 `xclip` (X11) or `wl-clipboard` (Wayland) for clipboard synchronization,

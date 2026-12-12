@@ -157,6 +157,7 @@ class DashboardWindow(QMainWindow):
         self.session.event.connect(self._on_event)
         self.session.log_line.connect(self._append_log)
         self.session.finished.connect(self._on_finished)
+        self.session.trust_requested.connect(self._on_trust_requested)
         self.session.choice_requested.connect(self._on_choice_requested)
 
     def _on_status(self, data: dict[str, Any]) -> None:
@@ -234,6 +235,31 @@ class DashboardWindow(QMainWindow):
 
     def _set(self, key: str, value: Any) -> None:
         self._metrics[key].setText("—" if value is None or value == "" else str(value))
+
+    def _on_trust_requested(self, fingerprint: str,
+                            response_event: Any, response: dict[str, str]) -> None:
+        box = QMessageBox(self)
+        box.setWindowTitle("Verify Mac identity")
+        box.setTextFormat(Qt.TextFormat.PlainText)
+        box.setText(f"Trust the Screen Sharing key for {self.values.host}:5900?")
+        box.setInformativeText(
+            f"{fingerprint}\n\nCompare this fingerprint with the one obtained "
+            "directly on the Mac. Choose No if you are unsure."
+        )
+        yes = box.addButton(QMessageBox.StandardButton.Yes)
+        no = box.addButton(QMessageBox.StandardButton.No)
+        box.setDefaultButton(no)
+        box.setEscapeButton(no)
+        self._choice_dialogs.append(box)
+
+        def finish(_result: int) -> None:
+            response["choice"] = "remember" if box.clickedButton() is yes else "cancel"
+            response_event.set()
+            self._choice_dialogs.remove(box)
+
+        box.finished.connect(finish)
+        QTimer.singleShot(self.SESSION_CHOICE_DIALOG_TIMEOUT_MS, box.reject)
+        box.open()
 
     def _on_choice_requested(self, console_user: str,
                              response_event: Any, response: dict[str, str]) -> None:

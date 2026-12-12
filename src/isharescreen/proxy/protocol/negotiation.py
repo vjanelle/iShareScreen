@@ -2,7 +2,7 @@
 
 Sequence (per Apple HP-mode RE):
     1. Open TCP, run version + security-types preamble
-    2. Auth: SRP with non-SRP RSA1+AES fallback
+    2. Auth: SRP or explicitly selected non-SRP RSA1+AES
     3. ClientInit + ServerInit
     4. Plaintext: ViewerInfo + Apple 0x12 follow-up
     5. Plaintext: VirtualDisplay + first SetEncodings
@@ -35,8 +35,9 @@ from .apple import (
     APPLE_0X12_FOLLOWUP,
     APPLE_VIEWER_COMMAND_MASK, APPLE_VIEWER_OS_VER,
 )
-from .auth import AuthError, do_nonsrp_auth, do_srp_auth
+from .auth import AuthError, _rsa1_init, do_nonsrp_auth, do_srp_auth
 from .enc1103 import StreamCipher
+from .host_trust import HostTrust
 from .offers import create_offers, extract_canvas_dims
 from .media_diagnostics import log_media_reply, log_media_transport
 from .rfb import (
@@ -243,31 +244,27 @@ def _open_socket_and_handshake(
 
 def _phase_auth(
     host: str, port: int, username: str, password: str, mode: str,
-    recorder=None,
+    recorder=None, host_trust: Optional[HostTrust] = None,
 ) -> tuple[socket.socket, bytes]:
-    """Open TCP, run auth (with fallback on AuthError), return live socket
-    and the 16-byte enc1103 master key."""
-    primary, fallback = (
-        (do_srp_auth, do_nonsrp_auth) if mode == "srp"
-        else (do_nonsrp_auth, do_srp_auth)
-    )
-
+    """Use exactly the requested authentication method on one connection."""
+    if mode not in ("srp", "nonsrp"):
+        raise AuthError("Unknown authentication mode")
+    authenticate = do_srp_auth if mode == "srp" else do_nonsrp_auth
     sock = _open_socket_and_handshake(host, port, recorder)
     try:
-        return sock, primary(sock, username, password)
-    except AuthError as e:
-        log.warning(
-            "%s failed (%s); falling back to %s",
-            primary.__name__, e, fallback.__name__,
-        )
+        key = _rsa1_init(sock)
+        if host_trust is not None:
+            host_trust.check(key)
+        master = authenticate(sock, username, password, key)
+        if host_trust is not None:
+            host_trust.commit()
+        return sock, master
+    except BaseException:
         sock.close()
-
-    sock = _open_socket_and_handshake(host, port, recorder)
-    return sock, fallback(sock, username, password)
+        raise
 
 
 # ── phase 2: ClientInit + ServerInit ──────────────────────────────────
-
 def _phase_client_init(sock: socket.socket) -> tuple[int, int]:
     """Send ClientInit (0xc1, shared-flag), read ServerInit (24-byte fixed
     header + variable-length name). Returns (server_width, server_height)."""
@@ -679,6 +676,7 @@ def connect_and_negotiate(
     password: str,
     *,
     auth_mode: str = "srp",
+    host_trust: Optional[HostTrust] = None,
     advertise: Optional[AdvertiseDims] = None,
     hdr: bool = False,
     curtain: bool = True,
@@ -719,7 +717,7 @@ def connect_and_negotiate(
     advertise = advertise or AdvertiseDims()
 
     sock, ecb_key = _phase_auth(host, port, username, password, auth_mode,
-                                recorder)
+                                recorder, host_trust)
     server_w, server_h = _phase_client_init(sock)
 
     # Auto-detect the SessionSelect prompt rather than requiring a pre-set
@@ -757,7 +755,7 @@ def connect_and_negotiate(
             except Exception:
                 pass
             sock, ecb_key = _phase_auth(host, port, username, password,
-                                        auth_mode, recorder)
+                                        auth_mode, recorder, host_trust)
             server_w, server_h = _phase_client_init(sock)
 
         # Read the (re-)issued SessionSelect prompt and send our cmd

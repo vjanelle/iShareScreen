@@ -8,7 +8,7 @@ stream cipher that follows.
 The SRP variant is the modern path used by macOS 15+. Verifier lookup is
 keyed on the username embedded in the RSA-encrypted modulus slot. The
 non-SRP path (auth type 0x21, the asyncvnc-style RSA1 challenge) works
-against every shipping macOS we've tested and is used as fallback.
+against every shipping macOS we've tested and requires explicit selection.
 
 Internals are decomposed into named phases per protocol step. Both
 `do_srp_auth` and `do_nonsrp_auth` are thin orchestrators.
@@ -16,6 +16,7 @@ Internals are decomposed into named phases per protocol step. Both
 from __future__ import annotations
 
 import hashlib
+import hmac
 import logging
 import os
 import socket
@@ -60,10 +61,16 @@ def _rsa1_init(sock: socket.socket) -> RSAPublicKey:
     server distinguishes SRP vs. non-SRP by the c2s1 that follows."""
     sock.sendall(b"\x21" + b"\x00\x00\x00\x0a\x01\x00RSA1\x00\x00\x00\x00")
     pkt_len = struct.unpack(">I", recv_exact(sock, 4))[0]
+    if not 6 < pkt_len <= 8192:
+        raise AuthError("Invalid RSA1 response length")
     pkt = recv_exact(sock, pkt_len)
     # 2-byte direction prefix, then u32 BE keyLength, then DER-encoded pubkey.
     key_len = struct.unpack(">I", pkt[2:6])[0]
+    if not 0 < key_len <= pkt_len - 6:
+        raise AuthError("Invalid RSA1 public key length")
     server_pub = load_der_public_key(pkt[6:6 + key_len])
+    if not isinstance(server_pub, RSAPublicKey) or server_pub.key_size != 2048:
+        raise AuthError("Expected an RSA-2048 Screen Sharing host key")
     log.info("RSA1 init: server pubkey %d bits", server_pub.key_size)
     return server_pub
 
@@ -110,10 +117,11 @@ def _read_nonsrp_result(sock: socket.socket) -> None:
         raise AuthError(f"non-SRP auth rejected: result={result}")
 
 
-def do_nonsrp_auth(sock: socket.socket, username: str, password: str) -> bytes:
+def do_nonsrp_auth(
+    sock: socket.socket, username: str, password: str, server_pub: RSAPublicKey,
+) -> bytes:
     """Asyncvnc-style RSA1+AES auth (RFB auth type 0x21). Returns the AES key,
     which doubles as the enc1103 master key."""
-    server_pub = _rsa1_init(sock)
     aes_key = os.urandom(_NONSRP_AES_KEY_LEN)
     _send_nonsrp_credentials(sock, server_pub, aes_key, username, password)
     _read_nonsrp_result(sock)
@@ -326,19 +334,32 @@ def _send_srp_proof(
     sock.sendall(struct.pack(">I", 1076) + pay)
 
 
-def _read_srp_result(sock: socket.socket) -> None:
-    """Read M2 (server's proof of session-key knowledge) and the auth result.
-    We don't currently verify M2 — server's auth_result is canonical for
-    pass/fail. M2 verification would catch a server impersonation at the
-    SRP layer; worth adding later, not security-critical for pass/fail."""
-    m2_len = struct.unpack(">I", recv_exact(sock, 4))[0]
-    recv_exact(sock, m2_len)  # M2; not verified
+def _read_srp_result(sock: socket.socket, proof: _SrpProof) -> None:
+    """Validate the SASL final proof and the separate RFB SecurityResult."""
+    size = struct.unpack(">I", recv_exact(sock, 4))[0]
+    # The RSA1 envelope contains a 32-bit auth type and a 16-bit
+    # wrapper length before the 32-bit SASL payload length.
+    header = struct.Struct(">IHI")
+    payload = struct.Struct(">B64sB16sHI")
+    if size != header.size + payload.size:
+        raise AuthError(f"Invalid SRP server proof length ({size} bytes)")
+    frame = recv_exact(sock, size)
+    auth_type, wrapped, inner = header.unpack_from(frame)
+    proof_len, received, random_len, _, empty, zero = payload.unpack_from(frame, header.size)
+    if (auth_type != 2 or wrapped != inner + 4 or inner != payload.size or proof_len != _SRP_HASH_LEN
+            or random_len != 16 or empty or zero):
+        raise AuthError("Malformed SRP server proof")
+    expected = hashlib.sha512(proof.Ab + proof.M1 + proof.K).digest()
+    if not hmac.compare_digest(received, expected):
+        raise AuthError("Mac failed SRP server verification")
     result = struct.unpack(">I", recv_exact(sock, 4))[0]
     if result != 0:
         raise AuthError(f"SRP auth rejected: result={result}")
 
 
-def do_srp_auth(sock: socket.socket, username: str, password: str) -> bytes:
+def do_srp_auth(
+    sock: socket.socket, username: str, password: str, server_pub: RSAPublicKey,
+) -> bytes:
     """SRP-RFC5054-4096-SHA512-PBKDF2 against Apple screensharingd.
 
     Returns a 16-byte enc1103 master key derived from the SRP session key K.
@@ -346,12 +367,11 @@ def do_srp_auth(sock: socket.socket, username: str, password: str) -> bytes:
     + integrity, the post-SRP wire stays plaintext until enc1103 sets up
     AES-CBC, so deriving a 16-byte AES key is correct (verified empirically).
     """
-    server_pub = _rsa1_init(sock)
     _send_srp_modulus(sock, server_pub, username)
     challenge = _read_srp_challenge(sock)
     proof = _solve_srp(challenge, password)
     _send_srp_proof(sock, challenge, proof)
-    _read_srp_result(sock)
+    _read_srp_result(sock, proof)
     log.info("AUTH OK (SRP)")
     return hashlib.sha256(proof.K).digest()[:16]
 

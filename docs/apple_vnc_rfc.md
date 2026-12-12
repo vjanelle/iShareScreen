@@ -212,7 +212,7 @@ u8    empty_opaque_len = 0
 
 ##### 4.2.4.4 SRP Challenge
 
-- **Direction**: server→client. **Outer framing**: `u32 total_len || u8 step || u32 x || u32 payload_len`, where `x = payload_len + 4`. **Inner grammar**: `%c control || %m N || %m g || %o salt || %m B || %q iterations || %s options`.
+- **Direction**: server→client. **Outer framing**: `u32 total_len || u32 auth_type || u16 x || u32 payload_len`, where `auth_type = 2`, `x = payload_len + 4` and `total_len = payload_len + 10`. **Inner grammar**: `%c control || %m N || %m g || %o salt || %m B || %q iterations || %s options`.
 - Observed values: `control = 0x00`; `N` = 512 bytes = the well-known 4096-bit MODP safe prime (RFC 5054 / RFC 3526); `g = 0x05`; `salt` = 32 bytes; `B` = 512 bytes.
 - `iterations`: a `u64` PBKDF2 cost stored with the account's verifier and read from the wire. It is **account-specific**, not a fixed constant.
 - `options`: the ASCII string `mda=SHA-512,replay_detection,conf+int=ChaCha20-Poly1305,kdf=SALTED-SHA512-PBKDF2`. The client echoes this string verbatim in packet-2.
@@ -229,7 +229,7 @@ Group RFC 5054 4096-bit MODP; `g = 5`; hash SHA-512; password pre-processing `P'
 
 ##### 4.2.4.7 Final Proof and SecurityResult
 
-- **Final proof** (server→client): outer framing as §4.2.4.4 (`x = payload_len + 4`); inner `%o server_proof_M2 || %o server_random || %s empty || %u zero`. Observed `M2` = 64 bytes, `server_random` = 16 bytes.
+- **Final proof** (server→client): outer framing as §4.2.4.4 (`total_len = 98`, `x = 92`, `payload_len = 88`); inner `%o server_proof_M2 || %o server_random || %s empty || %u zero`. Observed `M2` = 64 bytes, `server_random` = 16 bytes.
 - **SecurityResult**: `u32 = 0` follows the final proof. On non-zero, the client MUST close (§12).
 
 ##### 4.2.4.8 Initial Wrap Key

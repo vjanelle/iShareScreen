@@ -51,6 +51,7 @@ from .media.quality_gate import TileVisState
 from .. import __version__ as _iss_version
 from .control import ControlServer
 from .protocol.burst import BurstStarved, InitialBurst, gather_initial_burst
+from .protocol.host_trust import HostTrust
 from .protocol.negotiation import (
     AdvertiseDims,
     NegotiationResult,
@@ -249,6 +250,8 @@ class SessionConfig:
     # encoder targets the new vdisplay rather than the console user's
     # screen). Mutually exclusive with `share_console`.
     alt_session: bool = False
+
+    host_trust: Optional[HostTrust] = None
 
     # Optional callback () -> "share_console" | "alt_session". Invoked during
     # negotiation when a different user is at the console and neither flag was
@@ -1452,6 +1455,7 @@ class Session:
         self._negotiation = connect_and_negotiate(
             self._dest_host, cfg.port, cfg.username, cfg.password,
             auth_mode=cfg.auth_mode,
+            host_trust=cfg.host_trust,
             advertise=cfg.advertise,
             hdr=cfg.hdr,
             curtain=cfg.curtain,

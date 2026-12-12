@@ -24,6 +24,8 @@ def test_saved_identity_and_password_build_foreground_config(saved_credentials):
     args = cli._make_parser().parse_args(["--saved-credentials", "--frontend", "desktop"])
     config = cli._build_session_config(args)
     assert (config.host, config.username, config.password) == ("mac", "alice", "saved-secret")
+    assert config.host_trust.endpoint == "mac:5900"
+    assert config.auth_mode == "srp"
     assert saved_credentials == [("mac", "alice")]
 
 

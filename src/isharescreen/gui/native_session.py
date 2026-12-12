@@ -4,6 +4,7 @@ from __future__ import annotations
 import http.server
 import logging
 import os
+import secrets
 import socket
 import subprocess
 import sys
@@ -90,6 +91,7 @@ class NativeSession(QObject):
     event = Signal(dict)
     log_line = Signal(str)
     finished = Signal(int)
+    trust_requested = Signal(str, object, object)
     choice_requested = Signal(str, object, object)
 
     def __init__(self, parent: QObject | None = None, *, verbose: bool = False):
@@ -133,6 +135,7 @@ class NativeSession(QObject):
         env = dict(os.environ)
         if self._choice_server is not None:
             port = self._choice_server.server_address[1]
+            env["ISS_TRUST_TOKEN"] = self._trust_token
             env["ISS_SESSION_CHOICE_URL"] = f"http://127.0.0.1:{port}/session-choice"
         command = _worker_command(
             sys.executable,
@@ -217,10 +220,12 @@ class NativeSession(QObject):
 
     def _start_choice_server(self) -> None:
         owner = self
+        self._trust_token = token = secrets.token_hex(32)
 
         class Handler(http.server.BaseHTTPRequestHandler):
             def do_POST(self) -> None:  # noqa: N802
-                if self.path != "/session-choice" or self.client_address[0] != "127.0.0.1":
+                trust = self.path == "/host-key/" + token
+                if self.client_address[0] != "127.0.0.1" or not (trust or self.path == "/session-choice"):
                     self.send_error(404)
                     return
                 try:
@@ -228,9 +233,15 @@ class NativeSession(QObject):
                     fields = parse_qs(body.decode("utf-8", errors="replace"))
                     console_user = (fields.get("console_user") or [""])[0]
                     completed = threading.Event()
-                    response: dict[str, str] = {"choice": "share_console"}
-                    owner.choice_requested.emit(console_user, completed, response)
-                    completed.wait(timeout=50.0)
+                    response = {"choice": "cancel" if trust else "share_console"}
+                    if trust:
+                        fingerprint = (fields.get("fingerprint") or [""])[0]
+                        owner.trust_requested.emit(fingerprint, completed, response)
+                    else:
+                        owner.choice_requested.emit(console_user, completed, response)
+                    if not completed.wait(timeout=50.0) and trust:
+                        self.send_error(408)
+                        return
                     payload = response["choice"].encode("ascii")
                     self.send_response(200)
                     self.send_header("Content-Type", "text/plain; charset=utf-8")
@@ -268,7 +279,8 @@ class NativeSession(QObject):
 
     def _read_control(self, socket_path: str, generation: int) -> None:
         conn: socket.socket | None = None
-        deadline = time.monotonic() + 30.0
+        # Both host approval and desktop selection can precede startup.
+        deadline = time.monotonic() + 30.0 + 2 * 50.0
         while not self._stop_evt.is_set() and generation == self._generation:
             proc = self._proc
             if proc is None or proc.poll() is not None:

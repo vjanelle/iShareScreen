@@ -10,6 +10,7 @@ obj/
 .idea/
 .vscode/
 tools/*
+!tools/mac_fingerprint.py
 !tools/dissector/
 *.pcap
 *.pcapng

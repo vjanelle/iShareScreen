@@ -109,7 +109,10 @@ def _make_parser() -> argparse.ArgumentParser:
     g.add_argument("--port", type=int, default=5900, help="TCP port (default 5900)")
     g.add_argument(
         "--auth", choices=("srp", "nonsrp"), default="srp",
-        help="authentication mode (default srp; falls back to nonsrp on rejection)",
+        help="authentication mode (default srp, no automatic fallback)",
+    )
+    g.add_argument(
+        "--host-fingerprint", help="require this SHA256 Screen Sharing host key fingerprint",
     )
     g.add_argument(
         "--frontend", choices=("browser", "desktop"), default="browser",
@@ -339,6 +342,36 @@ def _password_from_args(args: argparse.Namespace) -> Optional[str]:
     return None
 
 
+def _ask_host_trust(endpoint: str, fingerprint: str) -> str:
+    """Only an explicit approval from the native launcher or a TTY is valid."""
+    token = os.environ.get("ISS_TRUST_TOKEN")
+    if token:
+        import http.client
+        from urllib.parse import urlencode, urlsplit
+        port = urlsplit(os.environ["ISS_SESSION_CHOICE_URL"]).port
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=55)
+        try:
+            body = urlencode({"fingerprint": fingerprint})
+            conn.request("POST", "/host-key/" + token, body)
+            reply = conn.getresponse()
+            if reply.status == 200:
+                return reply.read(16).decode("ascii")
+        except (OSError, http.client.HTTPException):
+            log.error("Mac identity prompt unavailable")
+        finally:
+            conn.close()
+        return "cancel"
+    print(f"Unknown Screen Sharing key for {endpoint} — {fingerprint}", file=sys.stderr)
+    if not sys.stdin or not sys.stdin.isatty():
+        log.error("Verify the key independently and supply --host-fingerprint")
+        return "cancel"
+    try:
+        answer = input("Trust this Mac after verifying its fingerprint? [yes/No] ")
+        return "remember" if answer.strip().lower() == "yes" else "cancel"
+    except EOFError:
+        return "cancel"
+
+
 def _ask_session_choice(console_user: str = "") -> str:
     """Ask the launcher (the GUI) whether to share the console session or start
     an alt-session by POSTing to its local HTTP server (URL passed in
@@ -431,7 +464,14 @@ def _build_session_config(args: argparse.Namespace) -> SessionConfig:
             "missing required arg(s): " + ", ".join(missing) +
             " (run plain `iss` for the interactive connect GUI)"
         )
+    host_trust = None
+    if args.frontend == "desktop" or args.host_fingerprint:
+        from .proxy.protocol.host_trust import HostTrust
+        from .tui.storage import _state_dir
+        host_trust = HostTrust(_state_dir() / "known_hosts", args.host, args.port,
+                               _ask_host_trust, args.host_fingerprint)
     return SessionConfig(
+        host_trust=host_trust,
         host=args.host, port=args.port,
         username=args.user, password=cli_password or "",
         auth_mode=args.auth,
@@ -602,11 +642,10 @@ def main(argv: Optional[list[str]] = None) -> int:
         log.info("interrupted")
         return 130
     except Exception as e:
-        # Bad credentials are a user error, not a bug — clean message,
-        # no traceback even in --verbose, distinct exit code.
+        # Identity, proof and credential failures have distinct remedies.
         from isharescreen.proxy.protocol.auth import AuthError
         if isinstance(e, AuthError):
-            log.error("authentication failed — check username and password")
+            log.error("authentication failed — %s", e)
             return 2
         log.error("fatal: %s", e)
         if args.verbose:
