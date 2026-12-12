@@ -64,6 +64,46 @@ def default_socket_path() -> str:
     return str(base / "control.sock")
 
 
+def connect_control(socket_path: str, *, timeout: float | None = 1.0) -> socket.socket:
+    """Connect via the Windows loopback sidecar or a Unix domain socket."""
+    if sys.platform == "win32":
+        port = int(Path(socket_path + ".port").read_text(encoding="ascii").strip())
+        return socket.create_connection(("127.0.0.1", port), timeout=timeout)
+    conn = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        conn.settimeout(timeout)
+        conn.connect(socket_path)
+        return conn
+    except OSError:
+        conn.close()
+        raise
+
+
+def encode_control_message(message: dict[str, Any]) -> bytes:
+    return (json.dumps(message, separators=(",", ":")) + "\n").encode("utf-8")
+
+
+def take_json_lines(buffer: bytes, *, warn: bool = False) -> tuple[list[dict[str, Any]], bytes]:
+    """Parse complete newline-delimited JSON objects and retain a partial line."""
+    messages: list[dict[str, Any]] = []
+    lines = buffer.split(b"\n")
+    remainder = lines.pop()
+    for raw in lines:
+        if not raw.strip():
+            continue
+        try:
+            value = json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            if warn:
+                log.warning("Malformed control message: %s", exc)
+            continue
+        if isinstance(value, dict):
+            messages.append(value)
+        elif warn:
+            log.warning("Control command must be a JSON object")
+    return messages, remainder
+
+
 class ControlServer:
     """Publishes session snapshots and accepts client commands on a local
     socket. One server per Session; any number of clients can subscribe.
@@ -199,7 +239,7 @@ class ControlServer:
     # ── internals ──────────────────────────────────────────────────
 
     def _broadcast(self, msg: dict[str, Any]) -> None:
-        line = (json.dumps(msg, separators=(",", ":")) + "\n").encode("utf-8")
+        line = encode_control_message(msg)
         with self._clients_lock:
             dead: list[socket.socket] = []
             for c in self._clients:
@@ -215,7 +255,7 @@ class ControlServer:
                     pass
 
     def _send_to(self, c: socket.socket, msg: dict[str, Any]) -> bool:
-        line = (json.dumps(msg, separators=(",", ":")) + "\n").encode("utf-8")
+        line = encode_control_message(msg)
         try:
             c.sendall(line)
             return True
@@ -271,19 +311,8 @@ class ControlServer:
                 break
             if not chunk:
                 break
-            buf += chunk
-            while b"\n" in buf:
-                line, buf = buf.split(b"\n", 1)
-                if not line.strip():
-                    continue
-                try:
-                    msg = json.loads(line)
-                except json.JSONDecodeError as e:
-                    log.warning("malformed control command (%s): %r", e, line[:80])
-                    continue
-                if not isinstance(msg, dict):
-                    log.warning("control command not a dict: %r", msg)
-                    continue
+            commands, buf = take_json_lines(buf + chunk, warn=True)
+            for msg in commands:
                 try:
                     if self._on_command is not None:
                         self._on_command(msg)
@@ -298,4 +327,5 @@ class ControlServer:
             pass
 
 
-__all__ = ["ControlServer", "default_socket_path"]
+__all__ = ["ControlServer", "default_socket_path", "connect_control",
+           "encode_control_message", "take_json_lines"]

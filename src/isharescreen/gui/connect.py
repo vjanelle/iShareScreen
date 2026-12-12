@@ -19,7 +19,6 @@ import json
 import os
 import queue
 import signal
-import socket
 import subprocess
 import sys
 import threading
@@ -29,6 +28,7 @@ from collections import deque
 from urllib.parse import parse_qs
 
 from isharescreen import credentials
+from isharescreen.proxy.control import connect_control, encode_control_message, take_json_lines
 from isharescreen.runtime import session_command
 from isharescreen.tui.storage import ConnectFormValues, save_last
 
@@ -80,24 +80,9 @@ def _control_reader(sock_path: str) -> None:
     s = None
     for _ in range(120):  # ~60s of 0.5s retries while iss handshakes
         try:
-            if sys.platform == "win32":
-                # On Windows iss's ControlServer binds AF_INET on 127.0.0.1 and
-                # writes the chosen port to a "<path>.port" sidecar (control.py).
-                with open(sock_path + ".port") as pf:
-                    port = int(pf.read().strip())
-                s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-                s.connect(("127.0.0.1", port))
-            else:
-                s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-                s.connect(sock_path)
+            s = connect_control(sock_path, timeout=None)
             break
         except (OSError, ValueError):
-            try:
-                if s is not None:
-                    s.close()
-            except Exception:
-                pass
-            s = None
             time.sleep(0.5)
     if s is None:
         _emit("log", "[gui] could not reach iss control socket for stats")
@@ -109,15 +94,8 @@ def _control_reader(sock_path: str) -> None:
             chunk = s.recv(16384)
             if not chunk:
                 break
-            buf += chunk
-            while b"\n" in buf:
-                line, buf = buf.split(b"\n", 1)
-                if not line.strip():
-                    continue
-                try:
-                    msg = json.loads(line)
-                except Exception:
-                    continue
+            messages, buf = take_json_lines(buf + chunk)
+            for msg in messages:
                 t = msg.get("type")
                 if t == "snapshot":
                     _emit("snapshot", msg.get("data", {}))
@@ -143,7 +121,7 @@ def _send_command(cmd: dict) -> bool:
         _emit("log", "[gui] no control connection — is a session running?")
         return False
     try:
-        s.sendall((json.dumps(cmd) + "\n").encode())
+        s.sendall(encode_control_message(cmd))
         _emit("log", f"[gui] sent: {cmd.get('action')}")
         return True
     except OSError as e:

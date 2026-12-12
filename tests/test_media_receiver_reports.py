@@ -36,6 +36,23 @@ class MediaReceiverReportTests(unittest.TestCase):
         self.assertEqual(destination, ("192.0.2.19", 5900))
         self.session._sock_video.sendto.assert_not_called()
 
+    def test_mux_routes_sender_report_and_marked_audio_separately(self):
+        session = self.session
+        session._srtcp_dec = SRTCPDecryptor.from_blob(self.video_key)
+        report = struct.pack(">BBH6I", 0x80, 200, 6, 123, 0x1234, 0x56780000, 0, 0, 0)
+        protected = session._srtcp_enc.protect(report)
+        audio = bytes([0x80, 0x80 | 101]) + bytes(10)
+        session._handle_audio_rtp = Mock()
+        session._ctrl_q = Mock()
+        session._ctrl_q.get.side_effect = [protected, audio]
+        session._stop_evt = Mock()
+        session._stop_evt.is_set.side_effect = [False, False, True]
+
+        session._ctrl_process_loop()
+
+        session._handle_audio_rtp.assert_called_once_with(audio)
+        self.assertEqual(session._server_sr[123][0], 0x12345678)
+
     def test_video_report_uses_video_port_key_and_ssrc(self):
         self.session._send_rr_and_maybe_sr()
         self.session._sock_ctrl.sendto.assert_not_called()
@@ -63,6 +80,18 @@ class MediaReceiverReportTests(unittest.TestCase):
                                        on_tick=lambda: events.append("report"))
         self.assertEqual(events[0], "report")
         self.assertGreaterEqual(events.count("report"), 2)
+
+    def test_rapid_repair_wakeups_do_not_trigger_extra_profiles(self):
+        session = Mock()
+        session._tx_tick = 0
+        session._needs_post_layout_fir = False
+        session._stop_evt.is_set.side_effect = [False] * 6 + [True]
+        times = [10, 10.1, 10.2, 10.3, 10.4, 10.5, 12.2]
+        with patch("isharescreen.proxy.session.time.monotonic", side_effect=times):
+            Session._tx_loop(session)
+        self.assertEqual(session._drain_pending_nack.call_count, 6)
+        session._log_profile_snapshot.assert_called_once()
+        self.assertAlmostEqual(session._log_profile_snapshot.call_args.args[0], 2.2)
 
 
 if __name__ == "__main__":

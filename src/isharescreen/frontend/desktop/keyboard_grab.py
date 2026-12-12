@@ -34,6 +34,14 @@ class KeyboardGrab(Protocol):
     def disable(self) -> None: ...
 
 
+def _safety_release(grab: KeyboardGrab) -> None:
+    """Best-effort keyboard release during interpreter shutdown."""
+    try:
+        grab.disable()
+    except Exception:
+        pass
+
+
 # ── factory ──────────────────────────────────────────────────────────
 
 def make_grab(glfw_window, key_sender=None) -> KeyboardGrab:
@@ -142,7 +150,7 @@ class _X11Grab:
                 "glfw X11 native handles unavailable (window not yet realised?)"
             )
         self._held = False
-        atexit.register(self._safety_release)
+        atexit.register(_safety_release, self)
 
     def enable(self) -> bool:
         if self._held:
@@ -180,14 +188,6 @@ class _X11Grab:
         self._libx.XFlush(self._display)
         self._held = False
         log.info("keyboard grab released (X11)")
-
-    def _safety_release(self) -> None:
-        # Best-effort release on interpreter shutdown so a stack trace
-        # doesn't leave the user with a wedged X server.
-        try:
-            self.disable()
-        except Exception:
-            pass
 
 
 # ── Win32 implementation ─────────────────────────────────────────────
@@ -404,7 +404,7 @@ class _Win32Grab:
         # Our own modifier bitmap. Maintained from the LL hook events
         # since GetAsyncKeyState won't reflect keys we suppress.
         self._mods_held: set = set()  # set of VK codes currently held
-        atexit.register(self._safety_release)
+        atexit.register(_safety_release, self)
 
     def enable(self) -> bool:
         if self._hook:
@@ -496,12 +496,6 @@ class _Win32Grab:
                     pass
         self._mods_held.clear()
         log.info("keyboard grab released (Win32)")
-
-    def _safety_release(self) -> None:
-        try:
-            self.disable()
-        except Exception:
-            pass
 
 
 __all__ = ["KeyboardGrab", "make_grab"]

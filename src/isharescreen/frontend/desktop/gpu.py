@@ -8,15 +8,8 @@ Each tile's planes get written into a horizontal slice of the textures
 via `upload_tile`; we don't allocate or compose a CPU-side full-canvas
 buffer. Apple's HEVC RExt 4:4:4 source stays 4:4:4 end-to-end.
 
-Letterboxing: `draw` scales the decoded content (`content_dims`) by a
-single uniform factor to fit the target surface, then centers it, so the
-on-screen aspect always matches the decoded aspect — the image is never
-stretched. Bars appear (centered, symmetric) whenever the window aspect
-differs from the content aspect; the window fills completely when they
-match. This covers both cases: (a) the window resized to an aspect the
-canvas doesn't share, and (b) the host fell back to a real frame smaller
-than the advertised canvas (encoded into the top-left with the rest left
-as unwritten black padding, which `uv_scale` also crops out of sampling).
+The viewport fills the surface except for odd edge pixels left over
+when dynamic resolution rounds the requested dimensions down to even.
 """
 from __future__ import annotations
 
@@ -27,6 +20,13 @@ import numpy as np
 import wgpu
 from .color import HDR_UNORM_FEATURE, WGSL_COLOR, color_uniform, normalized_plane, unorm16_plane
 
+def video_extent(width: int, height: int, cw: int, ch: int) -> tuple[int, int]:
+    """Avoid linear filtering across an extra row or column from even rounding."""
+    if cw > 0 and ch > 0 and (width & ~1, height & ~1) == (cw, ch):
+        return cw, ch
+    return width, height
+
+
 # Opt-in cursor-overlay diagnostics. Set ISS_CURSOR_DEBUG=1 to log, on a
 # throttle, why the overlay did or didn't draw each frame.
 _CURSOR_DEBUG = os.environ.get("ISS_CURSOR_DEBUG") == "1"
@@ -35,32 +35,11 @@ _CURSOR_DEBUG = os.environ.get("ISS_CURSOR_DEBUG") == "1"
 log = logging.getLogger(__name__)
 
 
-WGSL = """
+_VIDEO_VERTEX = """
 struct VsOut {
     @builtin(position) pos: vec4<f32>,
     @location(0) uv: vec2<f32>,
 };
-
-// uv_scale maps the viewport's [0,1] sampling range onto just the
-// decoded-content sub-region of the LUMA texture, cropping out any black
-// padding the encoder left when the real frame is smaller than the
-// allocated canvas. (1,1) = sample the whole texture.
-// chroma_scale is uv_scale shrunk by the chroma subsample ratio (== uv_scale
-// for 4:4:4; half for 4:2:0). H.264/AVC is 4:2:0, so its half-res chroma is
-// written into the top-left of the full-size U/V textures; chroma_scale makes
-// the shader sample just that sub-region and the bilinear sampler upsamples
-// chroma to luma resolution — no CPU 4:2:0→4:4:4 upsample needed.
-// uv_offset shifts the sampling origin so we can show an arbitrary sub-rect of
-// the canvas (not just the top-left content crop): used to present ONE host
-// monitor out of a combined multi-display canvas (--display N). Default (0,0)
-// samples from the top-left, i.e. the whole content — unchanged behavior.
-struct Uniforms {
-    uv_scale: vec2<f32>,
-    uv_offset: vec2<f32>,
-    chroma_scale: vec2<f32>,
-    chroma_offset: vec2<f32>,
-};
-@group(0) @binding(4) var<uniform> U: Uniforms;
 
 @vertex
 fn vs(@builtin(vertex_index) i: u32) -> VsOut {
@@ -81,6 +60,30 @@ fn vs(@builtin(vertex_index) i: u32) -> VsOut {
     o.uv = uv[i];
     return o;
 }
+
+"""
+
+WGSL = _VIDEO_VERTEX + """
+// uv_scale maps the viewport's [0,1] sampling range onto just the
+// decoded-content sub-region of the LUMA texture, cropping out any black
+// padding the encoder left when the real frame is smaller than the
+// allocated canvas. (1,1) = sample the whole texture.
+// chroma_scale is uv_scale shrunk by the chroma subsample ratio (== uv_scale
+// for 4:4:4; half for 4:2:0). H.264/AVC is 4:2:0, so its half-res chroma is
+// written into the top-left of the full-size U/V textures; chroma_scale makes
+// the shader sample just that sub-region and the bilinear sampler upsamples
+// chroma to luma resolution — no CPU 4:2:0→4:4:4 upsample needed.
+// uv_offset shifts the sampling origin so we can show an arbitrary sub-rect of
+// the canvas (not just the top-left content crop): used to present ONE host
+// monitor out of a combined multi-display canvas (--display N). Default (0,0)
+// samples from the top-left, i.e. the whole content — unchanged behavior.
+struct Uniforms {
+    uv_scale: vec2<f32>,
+    uv_offset: vec2<f32>,
+    chroma_scale: vec2<f32>,
+    chroma_offset: vec2<f32>,
+};
+@group(0) @binding(4) var<uniform> U: Uniforms;
 
 @group(0) @binding(0) var y_tex: texture_2d<f32>;
 @group(0) @binding(1) var u_tex: texture_2d<f32>;
@@ -109,11 +112,7 @@ fn fs(in: VsOut) -> @location(0) vec4<f32> {
 # instead of on the CPU removes the single biggest cost in the live decode
 # pipeline (~half a core at 4-tile/60fps; see hevc.py _LEGACY_CHROMA). Same
 # BT.709 full-range matrix and uv_scale crop as the planar shader.
-WGSL_BIPLANAR = """
-struct VsOut {
-    @builtin(position) pos: vec4<f32>,
-    @location(0) uv: vec2<f32>,
-};
+WGSL_BIPLANAR = _VIDEO_VERTEX + """
 // Shares the same uniform buffer as the planar pipeline; reads only the first
 // two vec2s (uv_scale, uv_offset). Biplanar luma+chroma sample at the same uv,
 // so no separate chroma_scale/offset is needed here.
@@ -122,24 +121,6 @@ struct Uniforms {
     uv_offset: vec2<f32>,
 };
 @group(0) @binding(3) var<uniform> U: Uniforms;
-
-@vertex
-fn vs(@builtin(vertex_index) i: u32) -> VsOut {
-    let xy = array<vec2<f32>, 3>(
-        vec2<f32>(-1.0, -1.0),
-        vec2<f32>( 3.0, -1.0),
-        vec2<f32>(-1.0,  3.0),
-    );
-    let uv = array<vec2<f32>, 3>(
-        vec2<f32>(0.0, 1.0),
-        vec2<f32>(2.0, 1.0),
-        vec2<f32>(0.0, -1.0),
-    );
-    var o: VsOut;
-    o.pos = vec4<f32>(xy[i], 0.0, 1.0);
-    o.uv = uv[i];
-    return o;
-}
 
 @group(0) @binding(0) var y_tex: texture_2d<f32>;
 @group(0) @binding(1) var uv_tex: texture_2d<f32>;
@@ -752,16 +733,8 @@ class Renderer:
         """Render one frame into `target_view`, an attachment of size
         `target_w × target_h` surface pixels.
 
-        The decoded content (`content_dims` — the top-left sub-rect of the
-        textures the encoder actually filled) is scaled *uniformly* to the
-        largest size that fits the target, then centered. Uniform scale
-        preserves the decoded aspect ratio, so the image is never stretched;
-        a window that matches the content aspect fills completely, and any
-        leftover shows as symmetric black bars — letterbox when the window
-        is taller than the content aspect, pillarbox when wider — matching
-        Apple's viewer. `uv_scale` separately crops sampling to the content
-        sub-rect, so black texture padding (host fell back to a frame
-        smaller than the advertised canvas) is never sampled."""
+        Preserve native pixel alignment for even-rounded window sizes.
+        The UV transform crops out unused texture padding."""
         # The presented sub-rect (crop) in canvas texels: the full decoded
         # content by default, or one host monitor when a display crop is set.
         rx, ry, cw, ch = self.source_rect()
@@ -785,16 +758,10 @@ class Renderer:
             np.array([ux, uy, ox, oy, ux * crx, uy * cry, ox * crx, oy * cry],
                      dtype=np.float32).tobytes(),
         )
-        # Fill the whole window (the pre-rework baseline behavior). The window
-        # is aspect-locked to the content (see app.py), so a free resize fills
-        # with no distortion; when the window can't hold the aspect (maximize
-        # overrides the lock) the content stretches to fill rather than showing
-        # black bars. `uv_scale` (above) still crops sampling to the decoded
-        # sub-rect, so texture padding is never shown (no green/black bottom).
-        viewport = (0.0, 0.0, float(target_w), float(target_h))
-        # Per-axis content->screen scale, for placing the cursor overlay.
-        sclx = target_w / cw if cw > 0 else 1.0
-        scly = target_h / ch if ch > 0 else 1.0
+        vw, vh = video_extent(target_w, target_h, cw, ch)
+        viewport = (0.0, 0.0, float(vw), float(vh))
+        sclx = vw / cw if cw > 0 else 1.0
+        scly = vh / ch if ch > 0 else 1.0
         encoder = self._device.create_command_encoder()
         rpass = encoder.begin_render_pass(color_attachments=[{
             "view": target_view,
@@ -831,7 +798,7 @@ class Renderer:
                 )
         if _overlay_ok:
             cx, cy = self._cursor_pos
-            # Content texels map onto the full window per-axis (fill). Place
+            # Content texels map onto the video viewport (fill). Place
             # the cursor by the per-axis scale; size the sprite by the smaller
             # axis so it stays square (never stretched). `_cursor_scale` is a
             # calibration / ISS_CURSOR_SCALE multiplier (default 1.0).

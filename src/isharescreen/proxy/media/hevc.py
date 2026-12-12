@@ -17,7 +17,7 @@ RX threads enqueue NALUs and return; libavcodec releases the GIL inside
 HEVC heavy lifting happens.
 
 Hardware acceleration is requested per-platform (D3D11VA on Windows, VAAPI
-on Linux); macOS intentionally runs software-only (see _PLATFORM_HWACCELS).
+on Linux); macOS intentionally runs software-only (see _platform_hwaccels).
 Software libavcodec is the universal fallback and, in practice, the path
 nearly everyone hits: Apple's stream is HEVC RExt 4:4:4, which the common
 desktop HW decoders (D3D11VA/DXVA2/VAAPI) do not support — they are 4:2:0
@@ -48,9 +48,11 @@ _nalu_dump_f = open(_NALU_DUMP_PATH, "wb") if _NALU_DUMP_PATH else None
 import av
 
 from .tiles import TileFrame, iter_burst_nalus
-from .nalu import IDR_RANGE
+from .nalu import IDR_RANGE, hevc_nal_type
+from .hevc_rps import IDR_RANGE as IDR_TYPES, HevcRpsTracker
 from ..video_formats import hevc_chroma
-from .quality_gate import FrameQualityGate, TileVisState
+from .decoder_base import QueuedDecoder
+from .quality_gate import FrameQualityGate
 from .decode_common import (
     _NAL_START_CODE,
     _CODEC_FLAG_LOW_DELAY,
@@ -90,11 +92,6 @@ _LEGACY_CHROMA = os.environ.get("ISS_LEGACY_CHROMA") == "1"
 _PERTILE_RECOVERY = os.environ.get("ISS_PERTILE_RECOVERY", "1") != "0"
 
 
-# Decode-worker queue + lifecycle.
-_QUEUE_MAX = 512                           # NALUs in flight to the decoder
-_WORKER_DEQUEUE_TIMEOUT_S = 0.5
-_WORKER_JOIN_TIMEOUT_S = 2.0
-
 # HW-accel fallback thresholds — empirical (Windows D3D11VA, Linux iGPU
 # VAAPI). 10 was too aggressive: a HW decoder routinely emits 10+ EAGAINs
 # during warm-up (codec buffering input before producing output). 50 lets it
@@ -118,24 +115,12 @@ _HWACCEL_BURST_MIN_FRAMES = 5
 _PTS_MAP_SOFT_MAX = 4000
 _PTS_MAP_PRUNE_KEEP = 2000
 
-# Per-platform HW accel candidate list, in priority order.
-# macOS deliberately has NO hwaccel: Apple's stream is HEVC RExt 4:4:4 and
-# the only macOS HW path for it is VideoToolbox, but a real macOS user would
-# run Apple's own Screen Sharing.app, not iss. Forcing software decode on
-# macOS keeps it on the exact same libavcodec path as Windows/Linux (where
-# 4:4:4 has no HW decoder either — D3D11VA/DXVA2/VAAPI are 4:2:0-only), so
-# the macOS box is a faithful test bed for the platforms that matter.
-_PLATFORM_HWACCELS: dict[str, tuple[str, ...]] = {
-    "darwin": (),
-    # NVIDIA's NVDEC supports HEVC RExt 4:4:4; D3D11VA can fail to bind
-    # that profile on current NVIDIA drivers. Try CUDA first when available.
-    "win32": ("cuda", "d3d11va", "d3d12va"),
-    "*": ("vaapi", "cuda", "vulkan"),
-}
-
 
 def _platform_hwaccels() -> tuple[str, ...]:
-    return _PLATFORM_HWACCELS.get(sys.platform, _PLATFORM_HWACCELS["*"])
+    # Native VideoToolbox has its own decoder. On macOS the libav path
+    # remains software-only for compatibility testing.
+    from .hwcaps import hevc_hwaccels
+    return () if sys.platform == "darwin" else hevc_hwaccels()
 
 
 # `_TileSlot`, `_HW_FRAME_FORMATS`, and `_av_frame_to_tile` now live in
@@ -145,7 +130,7 @@ def _platform_hwaccels() -> tuple[str, ...]:
 
 # ── main decoder ─────────────────────────────────────────────────────
 
-class HevcDecoder:
+class HevcDecoder(QueuedDecoder):
     """N-tile HEVC decoder with one shared codec context and HW→SW fallback.
 
     Lifecycle:
@@ -227,7 +212,6 @@ class HevcDecoder:
         # NALU through the tracker before queueing it for decode; if
         # the slice references a POC we never saw, we know the
         # decoder will conceal and we mark the tile as needing FIR.
-        from .hevc_rps import HevcRpsTracker  # local to avoid cycles
         self._rps_tracker = HevcRpsTracker()
         # Per-tile DONL (decoding-order number) of the last cleanly-decoded
         # frame (one whose reference picture set is fully present). The host's
@@ -246,18 +230,12 @@ class HevcDecoder:
         self._hw_verified = False  # first-frame HW-binding truthfulness check
         self._hw_failed = False
 
-        # Decode worker + queue.
-        self._queue: Optional[queue.Queue] = None
-        self._worker: Optional[threading.Thread] = None
-        self._stop = threading.Event()
-        # When True (during feed_burst), feed_nalu runs decode synchronously
-        # on the calling thread instead of queueing.
-        self._sync_decode_mode = False
-        self._queue_full_drops: int = 0
+        super().__init__("hevc-decode", 0.5)
 
         # PTS bookkeeping. Only the active decoder thread (sync mode = main
         # caller; async mode = worker) reads/writes these.
         self._next_pts = 0
+        self._active_decode: tuple[int, int] | None = None
         self._pts_to_tile: dict[int, int] = {}
         self._pts_submit_t: dict[int, float] = {}
         self._decode_latency_ms: float = 0.0
@@ -344,15 +322,14 @@ class HevcDecoder:
 
         try:
             for idx, (ti, nalu) in enumerate(iter_burst_nalus(tile_nalu_cache)):
-                if nalu and ((nalu[0] >> 1) & 0x3F) in IDR_RANGE:
+                if nalu and hevc_nal_type(nalu[0]) in IDR_RANGE:
                     seen_idr = True
                 if seen_idr:
                     per_tile_expected += 1
                 # Mirror the real decode order in the reference tracker.
                 if nalu:
                     try:
-                        self._rps_tracker.check_slice(nalu)
-                        self._rps_tracker.commit_decoded()
+                        self._track_slice(nalu, hevc_nal_type(nalu[0]), burst=True)
                     except Exception:
                         pass
                 self._decode_one(nalu, ti)
@@ -396,47 +373,39 @@ class HevcDecoder:
             )
             self._fallback_to_software(tile_nalu_cache)
 
-    def feed_nalu(self, nalu: bytes, tile_idx: int, donl: Optional[int] = None) -> None:
-        """Send one NALU to the shared decoder. During `feed_burst` this
-        runs synchronously; otherwise it enqueues to the decoder worker
-        (libavcodec releases the GIL inside `decode()`).
+    def _track_slice(self, nalu: bytes, nal_type: int, *, burst: bool = False) -> set[int]:
+        # Only a full-picture IDR resets the entire POC sequence. A CRA
+        # can have a nonzero POC, and tiled streams share reference history.
+        if self.num_tiles == 1 and nal_type in IDR_TYPES:
+            if _is_decodable_nalu(nalu):
+                self._rps_tracker.start_single_picture_idr()
+            return set()
+        if not burst and nal_type in IDR_RANGE:
+            return set()
+        missing = self._rps_tracker.check_slice(nalu)
+        self._rps_tracker.commit_decoded()
+        return missing
 
-        Pre-decode RPS check: parse the slice's reference picture set
-        and compare it to the POCs we've seen. If any required POC is
-        missing, the decoder would conceal — instead we DROP the slice
-        outright and request a FIR. Letting libav decode a known-bad
-        slice produces a flood of "Could not find ref" log messages
-        and a gray frame for that POC; both are useless and trigger
-        cascade FIRs. Dropping is silent + free, and we'll resume
-        feeding once a fresh IDR arrives.
+    def feed_nalu(self, nalu: bytes, tile_idx: int, donl: Optional[int] = None) -> None:
+        """Track references in arrival order and submit slices to the shared decoder.
+
+        A predicted miss requests recovery but still reaches libav. The tracker
+        cannot model every cross-tile reference in a shared decoder context.
         """
         if len(nalu) >= 1:
-            nal_unit_type = (nalu[0] >> 1) & 0x3F
+            nal_unit_type = hevc_nal_type(nalu[0])
             # Tally per-tile NALU-type histogram for diagnostics.
             if 0 <= tile_idx < len(self.nalu_counts_per_tile):
                 bucket = self.nalu_counts_per_tile[tile_idx]
                 bucket[nal_unit_type] = bucket.get(nal_unit_type, 0) + 1
-            # Skip parameter-set NALUs (VPS=32, SPS=33, PPS=34) — only
-            # slice NALUs have an RPS we can check. IDRs (16-21) reset
-            # the DPB and have no inter-picture refs to validate.
-            from .hevc_rps import IRAP_RANGE
-            if nal_unit_type < 32 and nal_unit_type not in IRAP_RANGE:
-                missing = self._rps_tracker.check_slice(nalu)
-                # Commit the POC unconditionally. Apple's stream is
-                # 4 tiles sharing one codec context with independent
-                # per-tile POC sequences; per-tile teardown isn't
-                # something the tracker can model from a global view.
-                # Dropping slices here risks false-positive cascades
-                # (a tile's IDR resets the global tracker but the
-                # codec's DPB still has the other tiles' refs); the
-                # post-decode `decode_error_flags` path is the
-                # authoritative concealment signal anyway.
-                self._rps_tracker.commit_decoded()
+            if nal_unit_type < 32:
+                missing = self._track_slice(nalu, nal_unit_type)
                 # Record this frame's DONL for the LTRP ack when the slice's
                 # references are all present (best available pre-decode "this
                 # frame is good" signal). Post-decode concealment is still
                 # caught by decode_error_flags.
-                if not missing and donl is not None and 0 <= tile_idx < len(self.last_clean_donl):
+                if (not missing and nal_unit_type not in IDR_RANGE and donl is not None
+                        and 0 <= tile_idx < len(self.last_clean_donl)):
                     self.last_clean_donl[tile_idx] = donl
                 if missing:
                     # Mark for FIR but DO feed the slice. Feeding a
@@ -447,33 +416,7 @@ class HevcDecoder:
                     # fill. Apple responds to the FIR with a fresh
                     # IDR within ~200 ms which closes the window.
                     self._gate.mark_decode_error(tile_idx)
-        if self._sync_decode_mode:
-            self._decode_one(nalu, tile_idx)
-            return
-        if self._queue is None or self._worker is None or not self._worker.is_alive():
-            self._start_worker()
-        # `_teardown()` (called from `restart()` on the watchdog
-        # thread) sets `self._queue = None` mid-flight. We snapshot
-        # the reference here before the put and accept that a few
-        # NALUs may slip into a queue we're about to discard — the
-        # restart's `_start_worker()` call above creates a fresh
-        # one, and any orphans land harmlessly in the GC. Without
-        # this snapshot the video rx thread crashes on the
-        # AttributeError and never reattaches.
-        q = self._queue
-        if q is None:
-            return
-        try:
-            q.put_nowait((nalu, tile_idx))
-        except queue.Full:
-            # Queue overflow — drop. DIAGNOSTIC: a dropped slice that a
-            # later P-frame references (Apple uses refs ≤8 back) is a
-            # silent wedge trigger, so count + surface it.
-            self._queue_full_drops += 1
-            n = self._queue_full_drops
-            if n in (1, 10, 100, 1000) or n % 1000 == 0:
-                log.warning("decoder queue FULL — dropped slice for tile %d "
-                            "(drop count=%d) — worker not keeping up", tile_idx, n)
+        self._submit_decode(nalu, tile_idx)
 
     # -- consumer API --------------------------------------------------
 
@@ -503,7 +446,7 @@ class HevcDecoder:
         if frame is None or already_evaluated:
             return None
 
-        tile_frame, had_decode_error = _av_frame_to_tile(
+        tile_frame, _ = _av_frame_to_tile(
             frame, self._reformatter, self._seen_fmts, preserve_msb=preserve_msb,
         )
         with slot.lock:
@@ -511,69 +454,10 @@ class HevcDecoder:
 
         if tile_frame is None:
             return None
-        # libavcodec flagged this frame as concealed / corrupt — fire
-        # FIR immediately so the next IDR closes the failure window.
-        # The frame is still published so the operator sees the
-        # transient artifact rather than a frozen tile.
-        if had_decode_error:
-            self._gate.mark_decode_error(tile_idx)
-        else:
-            # Clean frame → reset the per-tile bad_streak so a
-            # transient burst of decode errors doesn't accumulate
-            # indefinitely and trip the persistent-concealment
-            # watchdog after a recovery has already happened.
-            self._gate.mark_clean(tile_idx)
+        self._gate.mark_clean(tile_idx)
         if not self._gate.should_publish(tile_idx, tile_frame):
             return None
         return tile_frame
-
-    def consume_fir_request(self) -> set[int]:
-        """Tile indices needing a fresh IDR. Read + cleared each call."""
-        return self._gate.consume_fir_request()
-
-    def tile_state(self, tile_idx: int) -> TileVisState:
-        """Gate's HUD-state snapshot for one tile."""
-        return self._gate.tile_state(tile_idx)
-
-    @property
-    def bad_tiles(self) -> set[int]:
-        """Tiles the gate considers gray/concealing and awaiting recovery
-        (decoder-agnostic; works on HW decoders too). See gate.bad_tiles."""
-        return self._gate.bad_tiles
-
-    @property
-    def hw_accel(self) -> Optional[str]:
-        """The active HW accelerator name, or None on software."""
-        return self._hw_name
-
-    @property
-    def decode_latency_ms(self) -> float:
-        return self._decode_latency_ms
-
-    @property
-    def decode_queue_depth(self) -> int:
-        q = self._queue
-        return q.qsize() if q is not None else 0
-
-    @property
-    def decode_queue_cap(self) -> int:
-        return _QUEUE_MAX
-
-    @property
-    def decode_queue_drops(self) -> int:
-        return self._queue_full_drops
-
-    @property
-    def good_counts(self) -> list[int]:
-        """Per-tile published-frame totals since last reset (INCLUDES
-        concealed/gray frames — this is throughput, not visual health)."""
-        return [t.good_count for t in self._tiles]
-
-    @property
-    def clean_counts(self) -> list[int]:
-        """Per-tile CLEAN (non-concealed) published-frame totals. A tile
-        whose good_count climbs but clean_count is flat is showing gray."""
-        return [t.clean_count for t in self._tiles]
 
     # -- lifecycle -----------------------------------------------------
 
@@ -593,6 +477,22 @@ class HevcDecoder:
 
     # -- internals: decode --------------------------------------------
 
+    def discard_current_picture(self) -> None:
+        """Called synchronously by the libav missing-reference log handler.
+
+        Only a callback on this decoder's own thread can identify the input.
+        Remove its PTS mapping so even a delayed output cannot replace a good
+        picture. Do not discard unrelated frames returned by the same call.
+        """
+        active = self._active_decode
+        if active is None or active[0] != threading.get_ident():
+            return
+        pts = active[1]
+        tile = self._pts_to_tile.pop(pts, None)
+        self._pts_submit_t.pop(pts, None)
+        if tile is not None:
+            self._record_corrupt_frame(tile)
+
     def _decode_one(self, nalu: bytes, tile_idx: int) -> None:
         """Wrap one NALU in an `av.Packet`, attach a fresh PTS, run through
         the shared codec, and dispatch any output frames back to per-tile
@@ -603,7 +503,7 @@ class HevcDecoder:
         if not _is_decodable_nalu(nalu):
             return
 
-        nal_type = (nalu[0] >> 1) & 0x3F
+        nal_type = hevc_nal_type(nalu[0])
         if nal_type in IDR_RANGE:
             slot = self._tiles[tile_idx]
             with slot.lock:
@@ -632,22 +532,11 @@ class HevcDecoder:
                 history.append(size)
                 if len(history) > self._IDR_HISTORY_LEN:
                     history.pop(0)
-            # Apple's HP encoder only ever emits IDRs on the base SSRC
-            # (= tile 0); the other tiles' SSRCs carry P-frames that
-            # reference the shared codec context's DPB. So an IDR
-            # arriving for ANY tile resets the DPB for ALL tiles, and
-            # all tiles' post-IDR grace windows should engage. Without
-            # this fan-out, tiles 1-3 would never see their grace
-            # engage, would stay perpetually flagged in
-            # `keyframe_required`, and we'd FIR them forever waiting
-            # for IDRs Apple architecturally won't send.
-            for ti in range(len(self._tiles)):
-                self._gate.mark_idr_observed(ti, suspicious=suspicious)
-            # Diagnostic: every IDR arrival. The "gate opens" log only
-            # fires once per reset so it under-reports actual IDR
-            # cadence; this DEBUG line is ground truth.
-            log.debug("IDR arrival: tile %d nt=%d (size=%d) suspicious=%s",
-                      tile_idx, nal_type, size, suspicious)
+            self._gate.mark_shared_idr(suspicious=suspicious)
+            # A refresh can visibly soften the image without a queue drop.
+            # Log arrivals separately from client requests and output resizes.
+            log.info("HEVC IDR arrival: tile %d nt=%d (size=%d) suspicious=%s",
+                     tile_idx, nal_type, size, suspicious)
             if not already:
                 log.debug("tile %d IDR (nt=%d) — gate opens", tile_idx, nal_type)
             if not self._dpb_has_idr:
@@ -704,7 +593,11 @@ class HevcDecoder:
                 # got the lock.
                 if self._codec is None:
                     return
-                frames = self._codec.decode(pkt)
+                self._active_decode = (threading.get_ident(), pts)
+                try:
+                    frames = self._codec.decode(pkt)
+                finally:
+                    self._active_decode = None
             published = False
             for frame in frames:
                 self._publish_frame(frame)
@@ -753,8 +646,7 @@ class HevcDecoder:
         ti = self._pts_to_tile.pop(frame.pts, None)
         submit_t = self._pts_submit_t.pop(frame.pts, None)
         if ti is None:
-            # PTS aged out of the map (rare on healthy streams; can happen
-            # if libavcodec reordered output and our prune fired between).
+            # Either explicitly discarded on a reference miss or aged out.
             log.debug("frame pts=%d not in map", frame.pts)
             return
         if submit_t is not None:
@@ -762,20 +654,22 @@ class HevcDecoder:
             latency_ms = (_time.monotonic() - submit_t) * 1000
             self._decode_latency_ms = 0.1 * latency_ms + 0.9 * self._decode_latency_ms
 
-        # Concealed (gray) frames carry libav's decode-error flag; count
-        # them in good_count (throughput) but NOT clean_count (real video),
-        # so the profile can distinguish a healthy tile from a gray one that
-        # is still churning concealed frames at full rate.
-        err = getattr(frame, "decode_error_flags", 0)
-        flg = getattr(frame, "flags", 0)
-        had_error = bool(err) or bool(flg & 0x01)
+        if self._reject_corrupt_frame(ti, frame):
+            return
 
         slot = self._tiles[ti]
         with slot.lock:
+            previous = slot.raw_frame
             slot.raw_frame = frame
             slot.good_count += 1
-            if not had_error:
-                slot.clean_count += 1
+            slot.clean_count += 1
+
+        # Compare within a tile since edge tiles can have different sizes.
+        if (previous is None or previous.width != frame.width
+                or previous.height != frame.height
+                or previous.format.name != frame.format.name):
+            log.info("HEVC tile %d output: %dx%d %s (pts=%s)",
+                     ti, frame.width, frame.height, frame.format.name, frame.pts)
 
         if self._on_frame_published is not None:
             try:
@@ -821,7 +715,7 @@ class HevcDecoder:
         err_no = getattr(exc, "errno", 0) or 0
         log.debug(
             "tile %d decode error: errno=%d nalu_len=%d nt=%d err=%s",
-            tile_idx, err_no, len(nalu), (nalu[0] >> 1) & 0x3F if nalu else -1, exc,
+            tile_idx, err_no, len(nalu), hevc_nal_type(nalu[0]) if nalu else -1, exc,
         )
 
         # `errno=35` (EAGAIN) from `avcodec_send_packet()` is pure
@@ -943,55 +837,6 @@ class HevcDecoder:
                 self._publish_frame(frame)
         except Exception as e:
             log.debug("drain_codec_to_slots: %s", e)
-
-    # -- internals: worker --------------------------------------------
-
-    def _start_worker(self) -> None:
-        if self._worker is not None and self._worker.is_alive():
-            return
-        self._stop.clear()
-        self._queue = queue.Queue(maxsize=_QUEUE_MAX)
-        self._worker = threading.Thread(
-            target=self._worker_loop, name="hevc-decode", daemon=True,
-        )
-        self._worker.start()
-
-    def _stop_worker(self) -> None:
-        if self._worker is None:
-            return
-        self._stop.set()
-        if self._queue is not None:
-            try:
-                self._queue.put_nowait(None)
-            except queue.Full:
-                pass
-        if threading.current_thread() is not self._worker:
-            self._worker.join(timeout=_WORKER_JOIN_TIMEOUT_S)
-        self._worker = None
-        self._queue = None
-
-    def _worker_loop(self) -> None:
-        # Snapshot the queue once. `_stop_worker()` (called from a
-        # restart on another thread) sets `self._queue = None` after
-        # signalling stop; if we read self._queue every iteration we
-        # crash on the next get(). The local reference keeps draining
-        # even after the parent has unlinked it — we exit on the
-        # _stop event regardless.
-        q = self._queue
-        if q is None:
-            return
-        while not self._stop.is_set():
-            try:
-                item = q.get(timeout=_WORKER_DEQUEUE_TIMEOUT_S)
-            except queue.Empty:
-                continue
-            if item is None:
-                break
-            nalu, tile_idx = item
-            try:
-                self._decode_one(nalu, tile_idx)
-            except Exception as e:
-                log.warning("hevc-decode worker swallowed error: %s", e)
 
     # -- internals: codec construction --------------------------------
 
@@ -1173,7 +1018,7 @@ def _is_decodable_nalu(nalu: bytes) -> bool:
     those missing first_slice_segment_in_pic_flag."""
     if len(nalu) < 3:
         return False
-    if (nalu[0] >> 1) & 0x3F > 31:
+    if hevc_nal_type(nalu[0]) > 31:
         return False
     return bool(nalu[2] & 0x80)
 

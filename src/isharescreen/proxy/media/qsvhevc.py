@@ -25,7 +25,6 @@ planar yuv444p for the existing full-resolution GPU upload.
 from __future__ import annotations
 
 import logging
-import queue
 import threading
 from fractions import Fraction
 from typing import Callable, Optional
@@ -33,18 +32,14 @@ from typing import Callable, Optional
 import av
 
 from .tiles import TileFrame, iter_burst_nalus
-from .quality_gate import FrameQualityGate, TileVisState
-from .hevc import _TileSlot, _av_frame_to_tile
+from .decoder_base import QueuedDecoder
+from .quality_gate import FrameQualityGate
+from .decode_common import _TileSlot, _av_frame_to_tile
+from .nalu import IDR_RANGE, hevc_nal_type
 
 log = logging.getLogger(__name__)
 
 _NAL_START = b"\x00\x00\x00\x01"
-_QUEUE_MAX = 512
-_WORKER_DEQUEUE_TIMEOUT_S = 0.2
-
-
-def _hevc_nal_type(b0: int) -> int:
-    return (b0 >> 1) & 0x3F
 
 
 def _is_vcl(nal_type: int) -> bool:
@@ -75,7 +70,7 @@ def qsv_hevc444_available() -> bool:
         return False
 
 
-class QsvHevcDecoder:
+class QsvHevcDecoder(QueuedDecoder):
     """Drop-in for HevcDecoder using Intel Quick Sync `hevc_qsv` for 4:4:4."""
 
     def __init__(
@@ -92,9 +87,6 @@ class QsvHevcDecoder:
         self._on_frame_published = on_frame_published
         self._gate = FrameQualityGate(num_tiles, enabled=enable_quality_gate)
         self._tiles: list[_TileSlot] = [_TileSlot() for _ in range(num_tiles)]
-        # Parallel had-error flag per tile, set by _publish_frame and read by
-        # get_frame. Protected by the corresponding slot.lock.
-        self._tile_had_error: list[bool] = [False] * num_tiles
         self.nalu_counts_per_tile: list[dict[int, int]] = [{} for _ in range(num_tiles)]
         self._reformatter: list[Optional[av.video.reformatter.VideoReformatter]] = [None]
         self._seen_fmts: set[str] = set()
@@ -139,11 +131,7 @@ class QsvHevcDecoder:
         self._pts_submit_t: dict[int, float] = {}
         self._decode_latency_ms: float = 0.0   # EMA; 0.0 until first frame
 
-        self._queue: Optional[queue.Queue] = None
-        self._worker: Optional[threading.Thread] = None
-        self._stop = threading.Event()
-        self._sync_decode_mode = False
-        self._queue_full_drops: int = 0
+        super().__init__("qsv-decode", 0.2)
         self._restart_suppressed: int = 0
 
     # -- configuration / lifecycle ------------------------------------
@@ -272,7 +260,6 @@ class QsvHevcDecoder:
                 slot.good_count = 0
                 slot.clean_count = 0
                 slot.last_evaluated_count = 0
-                self._tile_had_error[ti] = False
         with self._codec_lock:
             # Do NOT flush (decode(None)) before releasing the codec — hevc_qsv
             # intermittently crashes (STATUS_ACCESS_VIOLATION) in avcodec_send_packet
@@ -322,7 +309,7 @@ class QsvHevcDecoder:
         no-op (last_clean_donl is left None → full-IDR recovery on loss)."""
         if not nalu:
             return
-        t = _hevc_nal_type(nalu[0])
+        t = hevc_nal_type(nalu[0])
         if 0 <= tile_idx < len(self.nalu_counts_per_tile):
             self.nalu_counts_per_tile[tile_idx][t] = (
                 self.nalu_counts_per_tile[tile_idx].get(t, 0) + 1)
@@ -331,18 +318,17 @@ class QsvHevcDecoder:
         self._au_buf += _NAL_START + bytes(nalu)
         if _is_vcl(t):
             au = self._au_buf
-            # An IRAP (IDR/BLA/CRA, types 16..23) must carry parameter sets for
+            # An IRAP (IDR/BLA/CRA, types 16..21) must carry parameter sets for
             # hevc_qsv to size and root its DPB. The session harvests VPS/SPS/PPS
             # out of band, so burst IDR slices arrive bare — prepend the stored
             # params. Steady-state IDRs already include them inline (then
             # _au_has_params is set and we don't duplicate).
-            if 16 <= t <= 23:
+            if t in IDR_RANGE:
                 # IRAP (IDR/BLA/CRA): tell the gate a keyframe landed so its
                 # keyframe-required state clears and frames publish again. Apple
                 # uses a cross-tile shared DPB, so any tile's IDR re-roots all
                 # tiles — mark them all (mirrors HevcDecoder).
-                for gi in range(self.num_tiles):
-                    self._gate.mark_idr_observed(gi, suspicious=False)
+                self._gate.mark_shared_idr()
                 if not self._au_has_params:
                     params = self._build_extradata()
                     if params:
@@ -350,68 +336,9 @@ class QsvHevcDecoder:
             au_bytes = bytes(au)
             self._au_buf = bytearray()
             self._au_has_params = False
-            self._submit_au(au_bytes, tile_idx)
+            self._submit_decode(au_bytes, tile_idx)
 
-    def _submit_au(self, au: bytes, tile_idx: int) -> None:
-        if self._sync_decode_mode:
-            self._decode_au(au, tile_idx)
-            return
-        if self._queue is None or self._worker is None or not self._worker.is_alive():
-            self._start_worker()
-        q = self._queue
-        if q is None:
-            return
-        try:
-            q.put_nowait((au, tile_idx))
-        except queue.Full:
-            self._queue_full_drops += 1
-            n = self._queue_full_drops
-            if n in (1, 10, 100) or n % 1000 == 0:
-                log.warning("qsv decoder queue FULL — dropped AU for tile %d (n=%d)",
-                            tile_idx, n)
-
-    # -- worker / decode ----------------------------------------------
-
-    def _start_worker(self) -> None:
-        if self._worker is not None and self._worker.is_alive():
-            return
-        self._stop.clear()
-        self._queue = queue.Queue(maxsize=_QUEUE_MAX)
-        self._worker = threading.Thread(target=self._worker_loop, name="qsv-decode", daemon=True)
-        self._worker.start()
-
-    def _stop_worker(self) -> None:
-        if self._worker is None:
-            return
-        self._stop.set()
-        if self._queue is not None:
-            try:
-                self._queue.put_nowait(None)
-            except queue.Full:
-                pass
-        if threading.current_thread() is not self._worker:
-            self._worker.join(timeout=2.0)
-        self._worker = None
-        self._queue = None
-
-    def _worker_loop(self) -> None:
-        q = self._queue
-        if q is None:
-            return
-        while not self._stop.is_set():
-            try:
-                item = q.get(timeout=_WORKER_DEQUEUE_TIMEOUT_S)
-            except queue.Empty:
-                continue
-            if item is None:
-                break
-            au, ti = item
-            try:
-                self._decode_au(au, ti)
-            except Exception as e:
-                log.warning("qsv-decode worker swallowed error: %s", e)
-
-    def _decode_au(self, au: bytes, tile_idx: int) -> None:
+    def _decode_one(self, au: bytes, tile_idx: int) -> None:
         codec = self._codec
         if codec is None:
             return
@@ -454,25 +381,25 @@ class QsvHevcDecoder:
             # EMA with α=0.1 — ~10-frame smoothing window (~42 ms at 240 AU/s).
             self._decode_latency_ms = (0.1 * latency_ms
                                        + 0.9 * self._decode_latency_ms)
+        if self._reject_corrupt_frame(ti, frame):
+            return
         if not self._dpb_has_idr:
             self._dpb_has_idr = True
         # Convert av.VideoFrame → TileFrame (pure Python bytes) while still
-        # inside _codec_lock (called from _decode_au which holds the lock).
+        # inside _codec_lock (called from _decode_one which holds the lock).
         # QSV's surface pool cannot be reclaimed during a concurrent decode()
         # call while we hold the lock, so reading frame pixel data here is
         # safe. Storing a TileFrame (not av.VideoFrame) in the slot means the
         # render thread never touches a QSV surface, eliminating the
         # STATUS_ACCESS_VIOLATION in _av_frame_to_tile at get_frame() time.
-        tile_frame, had_err = _av_frame_to_tile(frame, self._reformatter, self._seen_fmts)
+        tile_frame, _ = _av_frame_to_tile(frame, self._reformatter, self._seen_fmts)
         if tile_frame is None:
             return
         slot = self._tiles[ti]
         with slot.lock:
             slot.raw_frame = tile_frame  # type: ignore[assignment]
-            self._tile_had_error[ti] = had_err
             slot.good_count += 1
-            if not had_err:
-                slot.clean_count += 1
+            slot.clean_count += 1
         if self._on_frame_published is not None:
             try:
                 self._on_frame_published(ti)
@@ -489,61 +416,14 @@ class QsvHevcDecoder:
             tile_frame = slot.raw_frame  # TileFrame stored by _publish_frame
             count = slot.good_count
             already = count <= slot.last_evaluated_count
-            had_err = self._tile_had_error[tile_idx]
-            self._tile_had_error[tile_idx] = False
         if tile_frame is None or already:
             return None
         with slot.lock:
             slot.last_evaluated_count = count
-        if had_err:
-            self._gate.mark_decode_error(tile_idx)
-        else:
-            self._gate.mark_clean(tile_idx)
+        self._gate.mark_clean(tile_idx)
         if not self._gate.should_publish(tile_idx, tile_frame):  # type: ignore[arg-type]
             return None
         return tile_frame  # type: ignore[return-value]
-
-    def consume_fir_request(self) -> set[int]:
-        return self._gate.consume_fir_request()
-
-    def tile_state(self, tile_idx: int) -> TileVisState:
-        return self._gate.tile_state(tile_idx)
-
-    @property
-    def decode_latency_ms(self) -> float:
-        """EMA of time from AU submit to frame output (ms). Reflects async
-        pipeline depth: async_depth=1 ≈ hardware decode time; higher values
-        ≈ hardware decode time + (depth-1) × frame interval."""
-        return self._decode_latency_ms
-
-    @property
-    def decode_queue_depth(self) -> int:
-        q = self._queue
-        return q.qsize() if q is not None else 0
-
-    @property
-    def decode_queue_cap(self) -> int:
-        return _QUEUE_MAX
-
-    @property
-    def decode_queue_drops(self) -> int:
-        return self._queue_full_drops
-
-    @property
-    def hw_accel(self) -> Optional[str]:
-        return self._hw_name
-
-    @property
-    def good_counts(self) -> list[int]:
-        return [t.good_count for t in self._tiles]
-
-    @property
-    def clean_counts(self) -> list[int]:
-        return [t.clean_count for t in self._tiles]
-
-    @property
-    def bad_tiles(self) -> set[int]:
-        return self._gate.bad_tiles
 
 
 __all__ = ["QsvHevcDecoder", "qsv_hevc444_available"]

@@ -72,7 +72,33 @@ class _SsrcState:
     initialized: bool = False
 
 
-class SRTPDecryptor:
+class _PacketCipher:
+    """Shared AES-CTR material. Each direction owns its own counters."""
+
+    _first_label = 0  # RTP labels 0, 1, 2
+
+    def __init__(self, master_key: bytes, master_salt: bytes) -> None:
+        label = self._first_label
+        cipher_key = _srtp_kdf(master_key, master_salt, label, 32)
+        self._auth_key = _srtp_kdf(master_key, master_salt, label + 1, 20)
+        salt = _srtp_kdf(master_key, master_salt, label + 2, 14)
+        self._salt_int = int.from_bytes(salt, "big") << 16
+        self._aes_key = algorithms.AES(cipher_key)
+
+    def _build_iv(self, ssrc: int, index: int) -> bytes:
+        # RTP uses ROC + sequence, RTCP uses the control packet index.
+        return (self._salt_int ^ (ssrc << 64) ^ (index << 16)).to_bytes(16, "big")
+
+
+class _ControlCipher(_PacketCipher):
+    _first_label = 3  # RTCP labels 3, 4, 5
+
+    @classmethod
+    def from_blob(cls, blob: bytes):
+        return cls(*_split_blob(blob))
+
+
+class SRTPDecryptor(_PacketCipher):
     """SRTP receiver: AES-256-CTR + HMAC-SHA1-80 with per-SSRC ROC tracking.
 
     Apple's HP stream uses 4 SSRCs per quality tier whose seq spaces are
@@ -81,11 +107,7 @@ class SRTPDecryptor:
     """
 
     def __init__(self, master_key: bytes, master_salt: bytes) -> None:
-        self._cipher_key = _srtp_kdf(master_key, master_salt, 0, 32)
-        self._auth_key = _srtp_kdf(master_key, master_salt, 1, 20)
-        self._salt = _srtp_kdf(master_key, master_salt, 2, 14)
-        self._salt_int = int.from_bytes(self._salt + b"\x00\x00", "big")
-        self._aes_key = algorithms.AES(self._cipher_key)
+        super().__init__(master_key, master_salt)
         self._states: dict[int, _SsrcState] = {}
         self._counts: defaultdict[int, int] = defaultdict(int)
 
@@ -118,11 +140,8 @@ class SRTPDecryptor:
         Tier 0 = the highest-quality (most-packets) group."""
         if not self._counts:
             return set()
-        import os
-        try:
-            grp = max(1, int(os.environ.get("ISS_TILES_PER_FRAME", "4")))
-        except ValueError:
-            grp = 4
+        from .offers import tiles_per_frame
+        grp = tiles_per_frame()
         sorted_ssrcs = sorted(self._counts.keys())
         groups: list[list[int]] = [[sorted_ssrcs[0]]]
         for s in sorted_ssrcs[1:]:
@@ -198,8 +217,7 @@ class SRTPDecryptor:
             return header, b""
 
         index = (roc << 16) | seq
-        iv_int = self._salt_int ^ (ssrc << 64) ^ (index << 16)
-        iv = iv_int.to_bytes(16, "big")
+        iv = self._build_iv(ssrc, index)
         dec = Cipher(self._aes_key, modes.CTR(iv)).decryptor()
         plaintext = dec.update(pkt[hdr_len:body_len]) + dec.finalize()
         return header, plaintext
@@ -226,14 +244,11 @@ class SRTPDecryptor:
         }
 
 
-class SRTPEncryptor:
+class SRTPEncryptor(_PacketCipher):
     """SRTP sender. Used only for the PT=101 keepalive Apple expects from us."""
 
     def __init__(self, master_key: bytes, master_salt: bytes, ssrc: int) -> None:
-        self._cipher_key = _srtp_kdf(master_key, master_salt, 0, 32)
-        self._auth_key = _srtp_kdf(master_key, master_salt, 1, 20)
-        self._salt = _srtp_kdf(master_key, master_salt, 2, 14)
-        self._aes_key = algorithms.AES(self._cipher_key)
+        super().__init__(master_key, master_salt)
         self.ssrc = ssrc
         self._seq = 0
         self._roc = 0
@@ -259,31 +274,15 @@ class SRTPEncryptor:
 
         header = struct.pack(">BBHII", 0x80, (pt & 0x7F) | (0x80 if marker else 0), seq, ts, self.ssrc)
         index = (roc << 16) | seq
-        iv_int = (
-            int.from_bytes(self._salt + b"\x00\x00", "big")
-            ^ (self.ssrc << 64)
-            ^ (index << 16)
-        )
-        iv = iv_int.to_bytes(16, "big")
+        iv = self._build_iv(self.ssrc, index)
         ciphertext = Cipher(self._aes_key, modes.CTR(iv)).encryptor().update(payload)
         body = header + ciphertext
         tag = hmac.new(self._auth_key, body + roc.to_bytes(4, "big"), "sha1").digest()[:_AUTH_TAG_LEN]
         return body + tag
 
 
-class SRTCPDecryptor:
+class SRTCPDecryptor(_ControlCipher):
     """SRTCP receiver. RTCP shares the same master key but uses labels 3/4/5."""
-
-    def __init__(self, master_key: bytes, master_salt: bytes) -> None:
-        self._cipher_key = _srtp_kdf(master_key, master_salt, 3, 32)
-        self._auth_key = _srtp_kdf(master_key, master_salt, 4, 20)
-        self._salt = _srtp_kdf(master_key, master_salt, 5, 14)
-        self._aes_key = algorithms.AES(self._cipher_key)
-
-    @classmethod
-    def from_blob(cls, blob: bytes) -> "SRTCPDecryptor":
-        key, salt = _split_blob(blob)
-        return cls(key, salt)
 
     def unprotect(self, srtcp_pkt: bytes) -> Optional[bytes]:
         if len(srtcp_pkt) < 8 + 4 + _AUTH_TAG_LEN:
@@ -308,35 +307,14 @@ class SRTCPDecryptor:
         plaintext = Cipher(self._aes_key, modes.CTR(iv)).decryptor().update(ciphertext)
         return hdr + plaintext
 
-    def _build_iv(self, ssrc: int, index: int) -> bytes:
-        iv = bytearray(self._salt + b"\x00\x00")
-        iv[4] ^= (ssrc >> 24) & 0xFF
-        iv[5] ^= (ssrc >> 16) & 0xFF
-        iv[6] ^= (ssrc >> 8) & 0xFF
-        iv[7] ^= ssrc & 0xFF
-        idx_be = index.to_bytes(4, "big")
-        iv[10] ^= idx_be[0]
-        iv[11] ^= idx_be[1]
-        iv[12] ^= idx_be[2]
-        iv[13] ^= idx_be[3]
-        return bytes(iv)
 
-
-class SRTCPEncryptor:
+class SRTCPEncryptor(_ControlCipher):
     """SRTCP sender. Wraps RR / FIR / PLI / NACK packets."""
 
     def __init__(self, master_key: bytes, master_salt: bytes) -> None:
-        self._cipher_key = _srtp_kdf(master_key, master_salt, 3, 32)
-        self._auth_key = _srtp_kdf(master_key, master_salt, 4, 20)
-        self._salt = _srtp_kdf(master_key, master_salt, 5, 14)
-        self._aes_key = algorithms.AES(self._cipher_key)
+        super().__init__(master_key, master_salt)
         self._index = 0
         self._lock = threading.Lock()
-
-    @classmethod
-    def from_blob(cls, blob: bytes) -> "SRTCPEncryptor":
-        key, salt = _split_blob(blob)
-        return cls(key, salt)
 
     def protect(self, rtcp_pkt: bytes) -> bytes:
         with self._lock:
@@ -347,18 +325,8 @@ class SRTCPEncryptor:
         plaintext = rtcp_pkt[8:]
         ssrc = struct.unpack(">I", hdr[4:8])[0]
 
-        iv = bytearray(self._salt + b"\x00\x00")
-        iv[4] ^= (ssrc >> 24) & 0xFF
-        iv[5] ^= (ssrc >> 16) & 0xFF
-        iv[6] ^= (ssrc >> 8) & 0xFF
-        iv[7] ^= ssrc & 0xFF
-        idx_be = index.to_bytes(4, "big")
-        iv[10] ^= idx_be[0]
-        iv[11] ^= idx_be[1]
-        iv[12] ^= idx_be[2]
-        iv[13] ^= idx_be[3]
-
-        ciphertext = Cipher(self._aes_key, modes.CTR(bytes(iv))).encryptor().update(plaintext)
+        iv = self._build_iv(ssrc, index)
+        ciphertext = Cipher(self._aes_key, modes.CTR(iv)).encryptor().update(plaintext)
         e_index = struct.pack(">I", 0x80000000 | index)
         body = hdr + ciphertext + e_index
         tag = hmac.new(self._auth_key, body, "sha1").digest()[:_AUTH_TAG_LEN]

@@ -87,11 +87,7 @@ class _TileSlot:
     don't tear."""
     raw_frame: Optional[av.VideoFrame] = None
     good_count: int = 0
-    # Frames published WITHOUT a libav decode-error flag — i.e. actually
-    # clean video, not concealed gray. `good_count` counts every published
-    # frame including concealed ones, so a fully-gray tile still shows a
-    # healthy good_count/rate; `clean_count` is the honest "is this tile
-    # showing real picture" signal. Compare the two in the profile log.
+    # Confirmed clean frames. AVC confirms these when the viewer consumes them.
     clean_count: int = 0
     last_evaluated_count: int = 0
     # Per-tile flag, kept for diagnostics. The actual publish gate is
@@ -122,6 +118,13 @@ _HW_FRAME_FORMATS = frozenset({
 _PACKED_444_FORMATS = frozenset({"vuyx", "vuya", "ayuv", "uyva", "xyuv"})
 
 
+def frame_is_corrupt(frame: av.VideoFrame) -> bool:
+    """PyAV exposes is_corrupt. Also handle raw libav flags when available."""
+    return bool(getattr(frame, "is_corrupt", False)
+                or getattr(frame, "decode_error_flags", 0)
+                or (getattr(frame, "flags", 0) & 1))
+
+
 def _av_frame_to_tile(
     frame: av.VideoFrame,
     reformatter_holder: list[Optional[av.video.reformatter.VideoReformatter]],
@@ -130,17 +133,10 @@ def _av_frame_to_tile(
 ) -> tuple[Optional[TileFrame], bool]:
     """Convert an `av.VideoFrame` to our `TileFrame`.
 
-    Returns `(tile, had_decode_error)`. `had_decode_error` is True when
-    libavcodec set `decode_error_flags` or marked the frame corrupt —
-    the cheapest signal we have for "the decoder concealed missing
-    reference data". The tile is still returned (publish-it-anyway
-    policy: a momentary visible artifact + a fast FIR is more useful
-    to the operator than a frozen tile)."""
-    err = getattr(frame, "decode_error_flags", 0)
-    flg = getattr(frame, "flags", 0)
-    had_error = bool(err) or bool(flg & 0x01)
-    if had_error:
-        log.debug("decode error: decode_error_flags=%d flags=0x%x", err, flg)
+    Return (None, True) for damaged frames before accessing their planes.
+    """
+    if frame_is_corrupt(frame):
+        return None, True
     fmt = frame.format.name
     width = frame.width
     height = frame.height
@@ -222,7 +218,7 @@ def _av_frame_to_tile(
             bit_depth=frame.format.components[0].bits,
             samples_msb_aligned=native_alignment,
             **metadata,
-        ), had_error
+        ), False
 
     if fmt in planar_444:
         yp, up, vp = frame.planes
@@ -236,10 +232,10 @@ def _av_frame_to_tile(
             bit_depth=frame.format.components[0].bits,
             samples_msb_aligned=native_alignment,
             **metadata,
-        ), had_error
+        ), False
 
     log.warning("unsupported decoded frame format: %s", fmt)
-    return None, had_error
+    return None, False
 
 
 __all__ = [

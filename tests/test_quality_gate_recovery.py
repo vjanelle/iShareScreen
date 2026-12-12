@@ -39,6 +39,20 @@ def _gate(num_tiles: int = 4) -> tuple[FrameQualityGate, _FakeClock]:
     return g, clk
 
 
+def test_shared_idr_requires_a_clean_frame_for_each_tile():
+    gate, _ = _gate()
+    gate.force_keyframe_all()
+    gate.mark_shared_idr(suspicious=True)
+    gate.mark_clean(0)
+    assert gate._keyframe_required == {0, 1, 2, 3}
+    gate.mark_shared_idr()
+    gate.mark_clean(2)
+    assert gate._keyframe_required == {0, 1, 3}
+    for tile in (0, 1, 3):
+        gate.mark_clean(tile)
+    assert not gate._keyframe_required
+
+
 def _drive_recovery(g: FrameQualityGate, clk: _FakeClock, tile: int = 0) -> None:
     """Break a tile, then deliver a fresh IDR + a clean post-IDR frame,
     advancing past the post-IDR grace so the clean mark isn't suppressed."""
@@ -119,3 +133,31 @@ def test_unreliable_then_reliable_still_holds():
     clk.advance(0.01)
     g.mark_clean(0)
     assert 0 not in g._keyframe_required          # reliable noise didn't re-hold
+
+
+def test_single_picture_clean_idr_waits_out_quiet_window_without_extra_fir():
+    gate, clock = _gate(1)
+    gate.mark_decode_error(0, reliable=False)
+    assert gate.consume_fir_request() == {0}
+    clock.advance(0.2)
+    gate.mark_shared_idr()
+    gate.mark_clean(0)
+    clock.advance(0.85)
+    assert gate.bad_tiles == {0}
+    assert gate.consume_fir_request() == set()
+    clock.advance(0.5)
+    gate.mark_clean(0)
+    assert not gate.bad_tiles
+
+
+def test_single_picture_post_idr_concealment_still_retries():
+    gate, clock = _gate(1)
+    gate.mark_decode_error(0, reliable=False)
+    assert gate.consume_fir_request() == {0}
+    clock.advance(0.2)
+    gate.mark_shared_idr()
+    clock.advance(0.1)
+    gate.mark_decode_error(0, reliable=False)
+    gate.mark_clean(0)
+    clock.advance(0.75)
+    assert gate.consume_fir_request() == {0}

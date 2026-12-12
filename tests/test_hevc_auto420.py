@@ -72,10 +72,33 @@ def test_desktop_auto_applies_420_to_offer_and_decoder(monkeypatch):
     run = Mock(return_value=0)
     monkeypatch.setitem(sys.modules, 'isharescreen.frontend.desktop.app', SimpleNamespace(run=run))
     args = SimpleNamespace(frontend='desktop', codec='auto', display=None, auto_quit_secs=None)
-    assert cli._run_frontend(object(), args) == 0
+    assert cli._run_frontend(SimpleNamespace(hdr=False), args) == 0
     assert os.environ['ISS_VIDEO_CODEC'] == 'hevc'
     assert os.environ['ISS_HEVC_CHROMA'] == '420'
     assert registry.select('hevc').name == 'libav-hevc420'
+
+
+@pytest.mark.parametrize('platform,hdr,override,expected', [
+    ('win32', True, None, 1),
+    ('win32', True, '4', 4),
+    ('win32', False, None, 4),
+    ('linux', True, None, 4),
+])
+@patch.dict(os.environ)
+def test_desktop_hdr_tile_default(monkeypatch, platform, hdr, override, expected):
+    from isharescreen import cli
+    from isharescreen.proxy.protocol.offers import tiles_per_frame
+
+    monkeypatch.setattr(sys, 'platform', platform)
+    monkeypatch.setenv('ISS_VIDEO_CODEC', 'hevc')
+    monkeypatch.setenv('ISS_HEVC_CHROMA', '444')
+    monkeypatch.delenv('ISS_TILES_PER_FRAME', raising=False)
+    if override:
+        monkeypatch.setenv('ISS_TILES_PER_FRAME', override)
+    run = Mock(side_effect=lambda *args, **kwargs: tiles_per_frame())
+    monkeypatch.setitem(sys.modules, 'isharescreen.frontend.desktop.app', SimpleNamespace(run=run))
+    args = SimpleNamespace(frontend='desktop', codec='hevc', display=None, auto_quit_secs=None)
+    assert cli._run_frontend(SimpleNamespace(hdr=hdr), args) == expected
 
 
 @pytest.mark.parametrize('frontend', ['desktop', 'browser'])

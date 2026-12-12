@@ -229,10 +229,8 @@ class DashboardWindow(QMainWindow):
     def _append_log(self, line: str) -> None:
         self._log_lines.append(line)
         del self._log_lines[:-4000]
+        # Qt follows the tail when visible and preserves the reader's selection.
         self.log_view.appendPlainText(line)
-        cursor = self.log_view.textCursor()
-        cursor.movePosition(cursor.MoveOperation.End)
-        self.log_view.setTextCursor(cursor)
 
     def _set(self, key: str, value: Any) -> None:
         self._metrics[key].setText("—" if value is None or value == "" else str(value))

@@ -73,6 +73,7 @@ def test_wake_at_same_size_reoffers_existing_media(monkeypatch, codec):
     assert b"video-offer" in offer and b"audio-offer" in offer
     assert session.canvas_dims == (1920, 1080)
     assert session._needs_post_layout_fir is True
+    assert session._tx_wakeup.is_set()
     # A same-size wake must not wait for changed SPS/config that may never come.
     assert session._needs_param_harvest is False
     assert session._avc_needs_reconfig is False

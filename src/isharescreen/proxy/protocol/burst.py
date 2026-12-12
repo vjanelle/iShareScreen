@@ -18,7 +18,10 @@ from dataclasses import dataclass
 from typing import Optional
 
 from ..media.bitstream import BitReader, remove_emulation_prevention
-from ..media.nalu import IDR_RANGE, NAL_PPS, NAL_SPS, NAL_VPS, reassemble_group, sort_rtp_packets
+from ..media.nalu import (
+    IDR_RANGE, NAL_PPS, NAL_SPS, NAL_VPS, hevc_nal_type, reassemble_group,
+    sort_rtp_packets,
+)
 from ..media.avc_nalu import (
     APPLE_CONFIG_MARKER, NAL_SLICE_IDR, parse_avc_config, reassemble_h264)
 from ..media.tiles import BurstNaluCache
@@ -76,19 +79,22 @@ def gather_initial_burst(
     decryptor: SRTPDecryptor,
     *,
     quality_tier: int = 0,
-    settle_seconds: float = 0.3,
-    deadline_seconds: float = 2.0,
-    min_packets: int = 100,
+    settle_seconds: float = 0.0,
+    deadline_seconds: float = 0.0,
+    min_packets: int = 0,
     codec: str = "hevc",
 ) -> InitialBurst:
     """Drain `udp_video_buf` into NAL units. Returns parameter sets, the per-
     tile NAL cache, and any incomplete groups for the streaming loop."""
-    deadline = time.time() + deadline_seconds
+    # Session drains the socket synchronously, so its list cannot grow here.
+    # Only wait when a caller explicitly supplies a live producer's budget.
+    deadline = time.monotonic() + deadline_seconds
     from .offers import tiles_per_frame
     has_donl = tiles_per_frame() > 1
-    while len(udp_video_buf) < min_packets and time.time() < deadline:
+    while len(udp_video_buf) < min_packets and time.monotonic() < deadline:
         time.sleep(0.05)
-    time.sleep(settle_seconds)
+    if settle_seconds > 0:
+        time.sleep(settle_seconds)
     log.info("initial-burst packets: %d", len(udp_video_buf))
 
     vps_nalu: Optional[bytes] = None
@@ -121,7 +127,7 @@ def gather_initial_burst(
     def _harvest_hevc_params(nalu: bytes) -> bool:
         if len(nalu) < 2:
             return False
-        nt = (nalu[0] >> 1) & 0x3f
+        nt = hevc_nal_type(nalu[0])
         if nt == NAL_VPS:
             nonlocal_state["vps"] = nalu
         elif nt == NAL_SPS:
@@ -163,7 +169,7 @@ def gather_initial_burst(
                 # when their timestamp group has no frame-end marker. Do not
                 # make startup depend on that group also containing a picture.
                 param_packets = [p for _, _, p in grp if len(p) >= 2
-                                 and ((p[0] >> 1) & 0x3f) in (32, 33, 34, 48)]
+                                 and hevc_nal_type(p[0]) in (32, 33, 34, 48)]
                 param_nalus = reassemble_group(param_packets, has_donl=has_donl)
                 harvested = [_harvest_hevc_params(nalu) for nalu in param_nalus]
                 if (len(param_packets) == len(grp) and harvested and all(harvested)
@@ -218,7 +224,7 @@ def gather_initial_burst(
             for nalu in reassemble_group([p for _, _, p in packets], has_donl=has_donl):
                 if len(nalu) < 2:
                     continue
-                nt = (nalu[0] >> 1) & 0x3F
+                nt = hevc_nal_type(nalu[0])
                 nonlocal_state.setdefault("hdr_bytes", set()).add(nalu[0])
                 if _harvest_hevc_params(nalu):
                     continue
@@ -253,12 +259,12 @@ def gather_initial_burst(
     # transport/FU bytes appear without HEVC VPS/SPS/PPS parameter-set bytes,
     # treat the stream as H.264 to avoid a false-positive HEVC classification.
     _raw = nonlocal_state.get("hdr_bytes", set()) | nonlocal_state.get("raw_hdr", set())
-    _has_hevc_params = any(((b >> 1) & 0x3F) in (NAL_VPS, NAL_SPS, NAL_PPS) for b in _raw)
+    _has_hevc_params = any(hevc_nal_type(b) in (NAL_VPS, NAL_SPS, NAL_PPS) for b in _raw)
     # HEVC AP (type 48, byte 0x60/0x61) is unambiguous: H.264 uses STAP-A
     # (type 24, byte 0x78) instead. HEVC FU (type 49, byte 0x62/0x63) is
     # ambiguous — it collides with H.264 data partition type 2/3.
-    _has_hevc_ap  = any(((b >> 1) & 0x3F) == 48 for b in _raw)
-    _has_hevc_fu  = any(((b >> 1) & 0x3F) == 49 for b in _raw)
+    _has_hevc_ap  = any(hevc_nal_type(b) == 48 for b in _raw)
+    _has_hevc_fu  = any(hevc_nal_type(b) == 49 for b in _raw)
     _is_hevc = _has_hevc_params or _has_hevc_ap or _has_hevc_fu
     _is_h264 = any((b & 0x80) == 0 and (b & 0x1F) in (1, 5, 7, 8, 24, 28, 29) for b in _raw) and not _has_hevc_params
     # Tiebreaker for ambiguous FU bytes only: if codec=avc and no AP packets
@@ -293,7 +299,7 @@ def gather_initial_burst(
     for ti in sorted(tile_nalus.keys()):
         nt_counts: defaultdict[int, int] = defaultdict(int)
         for nalu in tile_nalus[ti]:
-            nt_counts[(nalu[0] >> 1) & 0x3F] += 1
+            nt_counts[hevc_nal_type(nalu[0])] += 1
         log.info("tile %d NALUs: %s", ti, dict(nt_counts))
     log.info("IDRs from burst: tiles %s", sorted(last_idr.keys()))
 

@@ -27,6 +27,7 @@ import logging
 from dataclasses import dataclass, field
 from typing import Optional
 
+from .nalu import hevc_nal_type
 from .bitstream import BitReader, remove_emulation_prevention
 
 
@@ -362,6 +363,11 @@ class HevcRpsTracker:
         self._prev_poc_lsb = 0
         self._last_checked_poc = None
 
+    def start_single_picture_idr(self) -> None:
+        """A full-picture IDR always starts at POC zero, even before SPS parsing."""
+        self.reset()
+        self._seen_pocs.add(0)
+
     def feed_sps(self, sps_rbsp: bytes) -> None:
         """`sps_rbsp` is the SPS *without* the 2-byte NAL header,
         emulation-prevention NOT yet stripped — we strip here."""
@@ -403,7 +409,7 @@ class HevcRpsTracker:
         self._last_checked_poc = None
         if self.sps is None or len(nalu) < 3:
             return set()
-        nal_unit_type = (nalu[0] >> 1) & 0x3F
+        nal_unit_type = hevc_nal_type(nalu[0])
         # NAL header is 2 bytes; the rest is the slice header + data.
         rbsp = remove_emulation_prevention(nalu[2:])
         result = parse_slice_header_for_rps(

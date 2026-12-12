@@ -5,6 +5,17 @@ from isharescreen.proxy.protocol import offers
 from isharescreen.proxy.session import Session, SessionConfig
 
 
+def test_single_picture_hdr_omits_unacknowledgeable_ltrp(monkeypatch):
+    monkeypatch.setenv("ISS_VIDEO_CODEC", "hevc")
+    monkeypatch.setenv("ISS_HEVC_CHROMA", "444")
+    monkeypatch.setenv("ISS_TILES_PER_FRAME", "1")
+    monkeypatch.setenv("ISS_LTRP", "1")
+    blob = offers._build_mediablob(7, session_id=1, timestamp=1, hdr=True)
+    assert b"LTR;" not in blob
+    session = Session(SessionConfig(host="test", username="user", password="", hdr=True))
+    assert not session._ltr_enabled
+
+
 def test_avc_offer_disables_ltrp_even_when_global_default_is_on(monkeypatch):
     monkeypatch.setenv("ISS_VIDEO_CODEC", "avc")
     monkeypatch.setenv("ISS_LTRP", "1")

@@ -27,6 +27,11 @@ NAL_FRAGMENTATION = 49
 IDR_RANGE = range(16, 22)
 
 
+def hevc_nal_type(byte0: int) -> int:
+    """Extract nal_unit_type from the first HEVC NAL header byte."""
+    return (byte0 >> 1) & 0x3F
+
+
 def sort_rtp_packets(group):
     """Order (sequence, marker, payload) packets across a 16-bit wrap."""
     packets = sorted(group, key=lambda item: item[0])
@@ -51,7 +56,7 @@ def reassemble_group(payloads: Iterable[bytes], *, has_donl: bool = True) -> lis
     for pay in payloads:
         if len(pay) < 2:
             continue
-        nt = (pay[0] >> 1) & 0x3F
+        nt = hevc_nal_type(pay[0])
 
         if nt == NAL_AGGREGATION:
             # header(2) + DONL(2) + [size(2) + data]...
@@ -109,7 +114,7 @@ def first_donl(payloads: Iterable[bytes]) -> Optional[int]:
     for pay in payloads:
         if len(pay) < 2:
             continue
-        nt = (pay[0] >> 1) & 0x3F
+        nt = hevc_nal_type(pay[0])
         if nt == NAL_FRAGMENTATION:
             if len(pay) >= 5:
                 return struct.unpack(">H", pay[3:5])[0]
@@ -126,5 +131,7 @@ __all__ = [
     "NAL_SPS",
     "NAL_VPS",
     "first_donl",
+    "hevc_nal_type",
+    "sort_rtp_packets",
     "reassemble_group",
 ]

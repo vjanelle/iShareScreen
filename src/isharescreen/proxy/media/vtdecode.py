@@ -29,7 +29,8 @@ from dataclasses import dataclass, field
 from typing import Callable, Optional
 
 from .tiles import TileFrame, iter_burst_nalus
-from .nalu import IDR_RANGE
+from .nalu import IDR_RANGE, hevc_nal_type
+from .decoder_base import DecoderStatus
 from .quality_gate import FrameQualityGate
 
 log = logging.getLogger(__name__)
@@ -70,7 +71,7 @@ class _VTSlot:
     lock: threading.Lock = field(default_factory=threading.Lock)
 
 
-class VTHevcDecoder:
+class VTHevcDecoder(DecoderStatus):
     """Native VideoToolbox HEVC decoder. Mirrors `HevcDecoder`'s public API:
     `set_params`, `feed_burst`, `feed_nalu`, `get_frame`, `restart`, `close`,
     plus the `_gate` / `good_counts` / `hw_accel` attributes session.py reads."""
@@ -195,7 +196,7 @@ class VTHevcDecoder:
         session = self._session
         if session is None or not nalu:
             return
-        t = (nalu[0] >> 1) & 0x3F
+        t = hevc_nal_type(nalu[0])
         if 0 <= tile_idx < self.num_tiles:
             b = self.nalu_counts_per_tile[tile_idx]
             b[t] = b.get(t, 0) + 1
@@ -208,8 +209,7 @@ class VTHevcDecoder:
             # by an SSRC adoption or a stuck event from session.py, not by VT
             # (VT decodes fine) — stays armed forever and FIR-storms ("4 tiles
             # still need recovery; Apple not responding to FIR").
-            for ti in range(self.num_tiles):
-                self._gate.mark_idr_observed(ti)
+            self._gate.mark_shared_idr()
         # Only VCL slices (0-31) are decode frames. VPS/SPS/PPS (32-34), SEI
         # (39/40) etc. reached the decoder inline on the libav path, but VT
         # takes its parameter sets from the CMVideoFormatDescription — feeding
@@ -393,22 +393,6 @@ class VTHevcDecoder:
             slot.last_evaluated_count = count
             return frame
 
-    def consume_fir_request(self) -> set:
-        """Tile indices needing a fresh IDR (read + cleared) — gate-backed."""
-        return self._gate.consume_fir_request()
-
-    def tile_state(self, tile_idx: int):
-        """Gate HUD-state snapshot for one tile."""
-        return self._gate.tile_state(tile_idx)
-
-    @property
-    def hw_accel(self) -> Optional[str]:
-        return self._hw_name
-
-    @property
-    def good_counts(self) -> list:
-        return [t.good_count for t in self._tiles]
-
     @property
     def clean_counts(self) -> list:
         """Per-tile CLEAN (non-concealed) published-frame totals, the signal
@@ -417,17 +401,7 @@ class VTHevcDecoder:
         not publish the libav-style persistent-gray frames this metric exists
         to catch, so every published (good) frame counts as clean. Aliasing
         good_counts keeps API parity with HevcDecoder.clean_counts."""
-        return [t.good_count for t in self._tiles]
-
-    @property
-    def bad_tiles(self) -> set:
-        """Tiles the gate considers gray/concealing and awaiting recovery.
-        Delegates to the gate (decoder-agnostic), matching HevcDecoder."""
-        return self._gate.bad_tiles
-
-    @property
-    def decode_latency_ms(self) -> float:
-        return self._decode_latency_ms
+        return self.good_counts
 
     @property
     def decode_queue_depth(self) -> int:

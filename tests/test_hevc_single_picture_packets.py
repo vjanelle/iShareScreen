@@ -16,6 +16,16 @@ FRAGMENTS = [b"\x62\x01\x94\xaa\xbb", b"\x62\x01\x54\xcc\xdd"]
 
 
 class HevcSinglePicturePacketTests(unittest.TestCase):
+    @patch.dict(os.environ, {"ISS_VIDEO_CODEC": "hevc", "ISS_HEVC_CHROMA": "420"})
+    def test_ssrc_group_size_follows_offer_default(self):
+        from isharescreen.proxy.protocol.srtp import SRTPDecryptor
+        os.environ.pop("ISS_TILES_PER_FRAME", None)
+        decryptor = SRTPDecryptor.from_blob(bytes(46))
+        decryptor._counts.update({100: 4, 101: 60})
+        self.assertEqual(decryptor.get_primary_ssrc_group(), {101})
+        os.environ["ISS_TILES_PER_FRAME"] = "4"
+        self.assertEqual(decryptor.get_primary_ssrc_group(), {100, 101})
+
     @patch.dict(os.environ, {"ISS_TILES_PER_FRAME": "1"})
     def test_burst_fragment_order_survives_sequence_wrap(self):
         self._check_wrapped_burst(missing_middle=False)

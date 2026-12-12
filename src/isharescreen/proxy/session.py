@@ -42,12 +42,11 @@ from .input import InputController
 from .media.aac_eld import AacEldDecoder, make_aac_eld_decoder
 from .media.hevc import HevcDecoder
 from .media.avc import AvcDecoder
-from .media.nalu import first_donl, reassemble_group
+from .media.nalu import IDR_RANGE, hevc_nal_type, first_donl, reassemble_group
 from .media.avc_nalu import (
     APPLE_CONFIG_MARKER, parse_avc_config, reassemble_h264,
 )
 from .media.registry import resolve_codec
-from .video_formats import hevc_chroma
 from .media.quality_gate import TileVisState
 from .. import __version__ as _iss_version
 from .control import ControlServer
@@ -57,7 +56,7 @@ from .protocol.negotiation import (
     NegotiationResult,
     connect_and_negotiate,
 )
-from .protocol.offers import extract_offer_ssrc, create_offers
+from .protocol.offers import _ltrp_enabled_for_codec, extract_offer_ssrc, create_offers
 from .protocol.rfb import warmup_tcp, parse_apple_display_layout, DisplayRect
 from .protocol.rtcp import (
     build_empty_sr,
@@ -88,10 +87,9 @@ log = logging.getLogger(__name__)
 # wasting CPU on idle ticks.
 _TX_INTERVAL_S = 0.5
 _RTCP_SR_EVERY_N_TICKS = 10              # 10 × 0.5 s = 5 s SR cadence
-# How often to emit the per-tile profile snapshot. 4 ticks × 0.5 s = 2 s
-# cadence — enough granularity to spot a stuck tile within a few seconds
-# without flooding the log.
-_TX_PROFILE_EVERY_N_TICKS = 4
+# Repair wakeups can generate many extra TX ticks during loss. Keep profile
+# collection off those bursts and measure rates over the actual interval.
+_PROFILE_INTERVAL_S = 2.0
 
 # How long we wait on a UDP socket recv before re-checking the stop flag.
 _UDP_RECV_TIMEOUT_S = 1.0
@@ -165,10 +163,12 @@ _SSRC_ADOPT_COOLDOWN_S = 1.5
 # group, eliminating the historical ping-pong concern.
 _SSRC_ADOPT_STALL_S = 2.0
 
-# How long an incomplete RTP group can live in `pending_groups` before we
-# evict it as a permanent hole (the marker never arrived). Avoids the
-# pending-groups dict growing unbounded on lossy links.
-_PENDING_GROUP_TTL_S = 0.2
+# A dense single-picture update may take hundreds of packets and longer
+# than 200 ms to arrive. Time out stalled pictures, with a separate bound
+# for an endless stream of unique packets carrying the same timestamp.
+_MARKER_IDLE_S = 0.2
+_MAX_PICTURE_AGE_S = 1.0
+_GROUP_EVICT_INTERVAL_S = 0.020
 
 # Once a later packet exposes an RTP sequence gap, retain that access
 # unit (and later units behind it) briefly while an immediate NACK asks Apple
@@ -176,6 +176,9 @@ _PENDING_GROUP_TTL_S = 0.2
 # milliseconds; 75 ms gives generous headroom without adding latency to
 # healthy frames, which still flush immediately.
 _RTP_REPAIR_WAIT_S = 0.075
+# One retry within the existing window. Bound feedback on sequence resets.
+_NACK_RETRY_S = 0.030
+_MAX_NACK_GAP = 256
 
 # How long a completed (marker-flushed) (SSRC, ts) key stays in the dedup
 # set so we drop late retransmits of already-processed packets without
@@ -314,6 +317,44 @@ class SessionConfig:
 _PktTuple = tuple[int, bool, bytes]  # (seq, marker, payload)
 
 
+def _is_muxed_rtcp(packet: bytes) -> bool:
+    """Use the same reserved payload range for mux counters and dispatch."""
+    return (len(packet) >= 2 and (packet[0] & 0xC0) == 0x80
+            and 64 <= (packet[1] & 0x7F) <= 95)
+
+
+class _PacketGroup(list[_PktTuple]):
+    """Keep arrival order for reassembly without rescanning on each packet."""
+
+    def __init__(self):
+        super().__init__()
+        self.sequences: set[int] = set()
+        self.marker_time: float | None = None
+        self.last_progress: float | None = None
+        self.first_rx: float | None = None
+        self.last_rx: float | None = None
+        self.max_rx_gap = 0.0
+
+    @property
+    def has_marker(self) -> bool:
+        return self.marker_time is not None
+
+    def add_packet(self, seq: int, marker: bool, payload: bytes,
+                   received_at: float | None = None) -> None:
+        if seq not in self.sequences:
+            # Burst handoffs lack socket timestamps. Leave those spans unknown.
+            if not self.sequences:
+                self.first_rx = received_at
+            if received_at is not None and self.last_rx is not None:
+                self.max_rx_gap = max(self.max_rx_gap, received_at - self.last_rx)
+            self.last_rx = received_at
+            self.sequences.add(seq)
+            self.last_progress = time.monotonic()
+            if marker and self.marker_time is None:
+                self.marker_time = self.last_progress
+            self.append((seq, marker, payload))
+
+
 # ── Session ──────────────────────────────────────────────────────────
 
 class Session:
@@ -349,6 +390,9 @@ class Session:
         self._needs_post_layout_fir: bool = False
         self._last_layout_reoffer_t: float = 0.0
         self._needs_param_harvest: bool = False
+        self._await_hevc_root = False
+        self._resize_retry_at: float | None = None
+        self._pre_resize_ssrcs: set[int] | None = None
         # Cross-RTP-group accumulators for the post-resize param harvest.
         self._harvest_vps: Optional[bytes] = None
         self._harvest_sps: Optional[bytes] = None
@@ -415,7 +459,7 @@ class Session:
         # Drain queues — see _video_drain_loop / _ctrl_drain_loop. The
         # drain threads do nothing but recvfrom + put_nowait; the
         # process threads do all decrypt + dispatch work.
-        self._video_q: queue.Queue[bytes] = queue.Queue(maxsize=_UDP_DRAIN_QUEUE_MAX)
+        self._video_q: queue.Queue[tuple[float, bytes]] = queue.Queue(maxsize=_UDP_DRAIN_QUEUE_MAX)
         self._ctrl_q: queue.Queue[bytes] = queue.Queue(maxsize=_UDP_DRAIN_QUEUE_MAX)
         self._video_q_dropped = 0
         self._ctrl_q_dropped = 0
@@ -470,6 +514,8 @@ class Session:
         self._max_seq: dict[int, int] = {}
         self._roc: dict[int, int] = {}
         self._nack_pending: dict[int, set[int]] = defaultdict(set)
+        # Owned by the video thread. TX consumes only _nack_pending.
+        self._nack_retry: dict[tuple[int, int], float] = {}
         # Cumulative packet-loss tracking. Lets consumers report a
         # real loss rate instead of guessing concealment is loss-driven.
         self._received_pkts: int = 0
@@ -511,13 +557,7 @@ class Session:
         # long-term reference. The DONL acks resolve to real encoder reference
         # tokens, keeping the encoder's references near (within our decoder's
         # picture buffer) instead of reaching far back and forcing a full IDR.
-        # LTRP is implemented only for HEVC: AVC has no clean DONL to echo in
-        # the acknowledgment. Keep the runtime sender aligned with offer
-        # negotiation instead of advertising a capability AVC cannot complete.
-        self._ltr_enabled = (
-            self._video_codec == "hevc"
-            and os.environ.get("ISS_LTRP", "1") != "0"
-        )
+        self._ltr_enabled = _ltrp_enabled_for_codec(self._video_codec)
         self._ltr_last_acked: int = 0
         self._ltr_acks_sent: int = 0
         # The per-ack LTR log fires at frame rate and drowns the debug log
@@ -810,14 +850,16 @@ class Session:
             width=width, height=height, hidpi_scale=hidpi_scale, hdr=self._config.hdr,
         )
         neg.cipher.encrypt_and_send(neg.sock, msg)
-        # Re-arm TCP and nudge encoder with FIRs for fresh IDRs.
+        # Re-arm TCP. An immediate HEVC FIR targets the old encoder and
+        # refreshes its last-publish clock just before the layout changes.
         try:
             neg.cipher.encrypt_and_send(
                 neg.sock, build_fbu_request(incremental=False)
             )
         except OSError:
             pass
-        self.request_fir()
+        if self._video_codec != "hevc":
+            self.request_fir()
 
     # ── public state inspection ──────────────────────────────────────
 
@@ -1291,9 +1333,9 @@ class Session:
         # the caller asked for one. Set the cached `hello` payload now so
         # any client connecting later gets the static session header
         # immediately, before the first periodic snapshot.
+        self._connect_wall_ts = time.time()
         if cfg.control_socket:
             try:
-                self._connect_wall_ts = time.time()
                 self._control = ControlServer(
                     cfg.control_socket, on_command=self._handle_ctrl_command,
                 )
@@ -1307,7 +1349,7 @@ class Session:
                     canvas={"w": self._negotiation.canvas_width,
                             "h": self._negotiation.canvas_height,
                             "tiles": num_tiles},
-                    decoder=self._decoder._hw_name or "software",
+                    decoder=self._decoder.hw_accel or "software",
                     audio_enabled=cfg.audio,
                     curtain=cfg.curtain,
                     share_console=cfg.share_console,
@@ -1440,7 +1482,7 @@ class Session:
         # different starvation. Let BurstStarved propagate so the caller does
         # a clean full reconnect, which is what actually restarts the stream.
         burst_buf: list[bytes] = []
-        # H.264 needs a longer drain + higher packet floor than HEVC: its tiles
+        # H.264 needs a longer drain than HEVC: its tiles
         # are independent slice chains and the burst must gather enough to seed
         # the shared decoder context before the streaming loop starts.
         _is_avc = self._video_codec == "avc"
@@ -1456,7 +1498,6 @@ class Session:
         return gather_initial_burst(
             burst_buf, self._video_decryptor, quality_tier=cfg.quality_tier,
             codec=self._video_codec,
-            min_packets=400 if _is_avc else 100,
         )
 
     def _teardown_negotiation_tcp(self) -> None:
@@ -1665,6 +1706,7 @@ class Session:
         self._max_seq = {}
         self._roc = {}
         self._nack_pending = defaultdict(set)
+        self._nack_retry = {}
         self._server_sr = {}
         self._runtime_canvas_w = 0
         self._runtime_canvas_h = 0
@@ -1679,6 +1721,9 @@ class Session:
         self._needs_post_layout_fir = False
         self._last_layout_reoffer_t = 0.0
         self._needs_param_harvest = False
+        self._await_hevc_root = False
+        self._resize_retry_at = None
+        self._pre_resize_ssrcs = None
         self._harvest_vps = None
         self._harvest_sps = None
         self._harvest_pps = {}
@@ -2052,6 +2097,11 @@ class Session:
                 or ("number of reference frames" in _ml
                     and "exceeds max" in _ml)):
             self._last_concealment_msg = msg
+            # Hardware downloads can lose frame-level corruption flags.
+            # Associate the log with its input before applying FIR cooldowns.
+            discard = getattr(self._decoder, "discard_current_picture", None)
+            if callable(discard):
+                discard()
             # Detection and wire-rate limiting are separate concerns. Every
             # confirmed AVC reference miss must gate deltas immediately, even
             # when a previous FIR keeps the fast-send path below on cooldown.
@@ -2284,6 +2334,7 @@ class Session:
         while not self._stop_evt.is_set():
             try:
                 pkt, _addr = sock.recvfrom(65536)
+                received_at = time.perf_counter()
             except socket.timeout:
                 continue
             except OSError as exc:
@@ -2332,7 +2383,7 @@ class Session:
                         loss_count += 1
                         continue
             try:
-                q.put_nowait(pkt)
+                q.put_nowait((received_at, pkt))
             except queue.Full:
                 self._video_q_dropped += 1
 
@@ -2343,7 +2394,10 @@ class Session:
         q = self._video_q
         while not self._stop_evt.is_set():
             try:
-                pkt = q.get(timeout=_UDP_RECV_TIMEOUT_S)
+                # Keep checking repair deadlines at the busy-stream cadence
+                # even if the sender goes idle with a partial frame.
+                timeout = _GROUP_EVICT_INTERVAL_S if self._pending_groups else _UDP_RECV_TIMEOUT_S
+                received_at, pkt = q.get(timeout=timeout)
             except queue.Empty:
                 self._evict_stale_groups()
                 continue
@@ -2358,14 +2412,14 @@ class Session:
             marker = bool(hdr[1] & 0x80)
 
             self._track_seq(ssrc, seq)
-            self._note_unknown_ssrc(ssrc)
-            self._queue_video_group_packet(ssrc, ts, seq, marker, payload)
+            self._note_unknown_ssrc(ssrc, payload)
+            self._queue_video_group_packet(ssrc, ts, seq, marker, payload, received_at)
 
             # Expire repair/no-marker holes even while the queue stays busy.
             # Previously eviction ran only on queue.Empty, which may never
             # happen during an active 60 fps stream.
             now = time.monotonic()
-            if now - self._last_group_evict_t >= 0.020:
+            if now - self._last_group_evict_t >= _GROUP_EVICT_INTERVAL_S:
                 self._last_group_evict_t = now
                 self._evict_stale_groups()
 
@@ -2392,10 +2446,10 @@ class Session:
         if self._video_codec != "hevc" or not grp:
             return False
         payloads = [packet[2] for packet in self._sorted_group_packets(grp)]
-        if any(len(p) < 2 or ((p[0] >> 1) & 0x3f) not in (32, 33, 34, 48) for p in payloads):
+        if any(len(p) < 2 or hevc_nal_type(p[0]) not in (32, 33, 34, 48) for p in payloads):
             return False
         nalus = reassemble_group(payloads, has_donl=self.num_tiles > 1)
-        return bool(nalus) and all(len(n) >= 2 and ((n[0] >> 1) & 0x3f) in (32, 33, 34) for n in nalus)
+        return bool(nalus) and all(len(n) >= 2 and hevc_nal_type(n[0]) in (32, 33, 34) for n in nalus)
 
     def _group_complete(self, key: tuple[int, int], grp: list[_PktTuple]) -> bool:
         """True when marker boundaries and the AU's sequence range are intact."""
@@ -2471,6 +2525,7 @@ class Session:
         seq: int,
         marker: bool,
         payload: bytes,
+        received_at: float | None = None,
     ) -> None:
         """Accumulate one RTP payload and flush it in decode order.
 
@@ -2483,16 +2538,18 @@ class Session:
         if key in self._recently_flushed:
             return
         grp = self._pending_groups.get(key)
-        if grp is None:
-            grp = []
+        if not isinstance(grp, _PacketGroup):
+            # The initial burst hands off plain lists, sometimes mid-frame.
+            initial = grp
+            grp = _PacketGroup()
+            if initial is not None:
+                for packet in initial:
+                    grp.add_packet(*packet)
+            else:
+                self._group_arrival[key] = time.monotonic()
             self._pending_groups[key] = grp
-            self._group_arrival[key] = time.monotonic()
-        # Retransmits can duplicate a packet already received. Keep one copy so
-        # duplicate sequence numbers cannot confuse gap detection/reassembly.
-        if not any(p[0] == seq for p in grp):
-            grp.append((seq, marker, payload))
-
-        if not any(p[1] for p in grp):
+        grp.add_packet(seq, marker, payload, received_at)
+        if not grp.has_marker:
             return
         now = time.monotonic()
         ordered_keys = self._ordered_group_keys(ssrc)
@@ -2511,6 +2568,15 @@ class Session:
         # carry no picture marker, before testing this picture's boundary.
         self._flush_ready_groups(ssrc)
 
+    def _marker_expired(self, key: tuple[int, int], now: float) -> bool:
+        started = self._group_arrival.get(key, now)
+        if now - started < _MARKER_IDLE_S:
+            return False
+        group = self._pending_groups.get(key)
+        last = getattr(group, "last_progress", None)
+        return (now - started >= _MAX_PICTURE_AGE_S
+                or now - (started if last is None else last) >= _MARKER_IDLE_S)
+
     def _flush_ready_groups(self, ssrc: int) -> None:
         """Drain complete buffered groups for one SSRC in decode order."""
         while True:
@@ -2520,24 +2586,38 @@ class Session:
             key = keys[0]
             grp = self._pending_groups.get(key, [])
             if not self._group_complete(key, grp):
-                self._group_repair_deadline.setdefault(
-                    key, time.monotonic() + _RTP_REPAIR_WAIT_S,
-                )
-                return
+                # NACK starts when the gap is observed. A picture waiting
+                # behind another damaged one has already spent that time
+                # in repair. Never restart its clock when it reaches the head.
+                now = time.monotonic()
+                marker_time = getattr(grp, "marker_time", None)
+                if marker_time is None and key not in self._group_repair_deadline:
+                    # Draining a predecessor can expose an in-flight tail.
+                    # Without a later marker there is no evidence of a gap.
+                    if not self._marker_expired(key, now):
+                        return
+                    reason = "RTP marker timeout"
+                else:
+                    deadline = self._group_repair_deadline.setdefault(
+                        key, (marker_time if marker_time is not None else now) + _RTP_REPAIR_WAIT_S,
+                    )
+                    if now < deadline:
+                        return
+                    reason = "NACK/reorder timeout"
+                self._drop_incomplete_group(key, reason=reason, now=now)
+                continue
             # A predecessor may have been repaired or intentionally dropped,
             # making this group complete under the newly advanced boundary.
             self._group_repair_deadline.pop(key, None)
             self._flush_group(key)
 
     def _flush_group(self, key: tuple[int, int]) -> None:
-        if self._decoder is None:
-            return
         grp = self._pending_groups.pop(key, None)
-        self._group_arrival.pop(key, None)
+        started = self._group_arrival.pop(key, None)
         repair_deadlines = getattr(self, "_group_repair_deadline", None)
         if repair_deadlines is not None:
             repair_deadlines.pop(key, None)
-        if grp is None:
+        if grp is None or self._decoder is None:
             return
         self._recently_flushed[key] = time.monotonic()
         ssrc, _ts = key
@@ -2556,7 +2636,18 @@ class Session:
 
         # Sort by seq, wraparound-aware.
         ordered = [p for _, _, p in packets]
-        self._tile_bytes[ti] = self._tile_bytes.get(ti, 0) + sum(len(p) for p in ordered)
+        payload_bytes = sum(map(len, ordered))
+        self._tile_bytes[ti] = self._tile_bytes.get(ti, 0) + payload_bytes
+        if (started is not None and len(packets) >= 100 and isinstance(grp, _PacketGroup)
+                and grp.first_rx is not None and grp.last_rx is not None):
+            span = grp.last_rx - grp.first_rx
+            log.debug(
+                "Large picture assembled: tile=%d packets=%d bytes=%d elapsed=%.1fms "
+                "rx_span=%.1fms max_gap=%.1fms after_rx=%.1fms payload_mbps=%s",
+                ti, len(packets), payload_bytes, (self._recently_flushed[key] - started) * 1000,
+                span * 1000, grp.max_rx_gap * 1000, (time.perf_counter() - grp.last_rx) * 1000,
+                f"{payload_bytes * 8 / span / 1_000_000:.1f}" if span > 0 else "unknown",
+            )
 
         # Frame-completeness check (native jitter-buffer behaviour). An
         # access unit is fragmented across consecutive RTP sequence
@@ -2603,13 +2694,13 @@ class Session:
         # decoder has the correct dimensions. (HEVC only — the AVC path
         # doesn't drive the virtual-display re-render.)
         if self._needs_param_harvest and nalus and self._video_codec != "avc":
-            self._harvest_param_sets(nalus)
+            self._harvest_param_sets(nalus, incomplete=incomplete)
             if self._needs_param_harvest:
                 # Harvest still incomplete: the shared decoder context is
                 # still sized for the OLD canvas. Feeding these new-canvas
                 # NALUs into it breaks the DPB on every resize and can
                 # wedge the decoder. Drop the group — the encoder re-sends
-                # the IDR burst (we FIR on harvest completion below, and
+                # the IDR burst (we FIR if harvest completes without an IDR, and
                 # `_check_stall` FIR-storms if the param sets are ever
                 # lost), so we resume cleanly once the new SPS/PPS land and
                 # the decoder is rebuilt.
@@ -2655,12 +2746,21 @@ class Session:
                     self._fresh_evt.set()
                 except Exception:
                     log.debug("video_au_callback raised", exc_info=True)
-            if _PASSTHROUGH_LOCAL_DECODE:
-                for nalu in nalus:
-                    self._decoder.feed_nalu(nalu, ti, donl=donl)
-        else:
-            for nalu in nalus:
-                self._decoder.feed_nalu(nalu, ti, donl=donl)
+            if not _PASSTHROUGH_LOCAL_DECODE:
+                return
+        for nalu in nalus:
+            # QSV and VideoToolbox keep their native contexts on restart.
+            # Pass through parameter sets, but never let the new encoder's
+            # first dependent pictures refer to the old encoder's frames.
+            if self._await_hevc_root:
+                if len(nalu) < 3:
+                    continue
+                kind = hevc_nal_type(nalu[0])
+                if kind in IDR_RANGE and nalu[2] & 0x80:
+                    self._await_hevc_root = False
+                elif kind < 32:
+                    continue
+            self._decoder.feed_nalu(nalu, ti, donl=donl)
 
     def _maybe_reharvest_avc_config(self, payloads: list[bytes]) -> None:
         """AVC post-resize reconfigure. Apple re-sends the 0x92 avcC config
@@ -2695,7 +2795,7 @@ class Session:
             self.request_fir()
             return
 
-    def _harvest_param_sets(self, nalus: list[bytes]) -> None:
+    def _harvest_param_sets(self, nalus: list[bytes], *, incomplete: bool) -> None:
         """Accumulate fresh VPS/SPS/PPS from the new encoder's burst, then
         install them and restart the decoder once all three are seen.
 
@@ -2714,7 +2814,7 @@ class Session:
         for nalu in nalus:
             if len(nalu) < 2:
                 continue
-            nt = (nalu[0] >> 1) & 0x3F
+            nt = hevc_nal_type(nalu[0])
             if nt == NAL_VPS:
                 self._harvest_vps = nalu
             elif nt == NAL_SPS:
@@ -2737,9 +2837,18 @@ class Session:
             self._decoder.set_params(
                 self._harvest_vps, self._harvest_sps, dict(self._harvest_pps),
             )
+            self._resize_retry_at = None
+            self._pre_resize_ssrcs = None
             self._decoder.restart()
             self._needs_param_harvest = False
-            self.request_fir()
+            # The caller feeds this group to the rebuilt decoder. A complete
+            # IDR (types 19/20, first_slice_segment_in_pic_flag set) already
+            # provides the new reference, so avoid a second full refresh.
+            if incomplete or not any(
+                len(n) > 2 and hevc_nal_type(n[0]) in (19, 20) and n[2] & 0x80
+                for n in nalus
+            ):
+                self.request_fir()
 
     def _drop_incomplete_group(
         self,
@@ -2769,9 +2878,11 @@ class Session:
             self._last_group_marker_seq.pop(ssrc, None)
         ti = self._ssrc_to_tile.get(ssrc)
         if ti is not None and self._decoder is not None:
+            last_progress = getattr(grp, "last_progress", None)
+            idle = now - (started if last_progress is None else last_progress)
             trigger = (
                 f"RTP access unit incomplete after repair window ({reason}; "
-                f"packets={len(grp)} age={(now - started) * 1000:.1f}ms)"
+                f"packets={len(grp)} age={(now - started) * 1000:.1f}ms idle={idle * 1000:.1f}ms)"
             )
             log.warning("%s — dropping frame and requesting fresh intra", trigger)
             mark_broken = getattr(
@@ -2791,28 +2902,15 @@ class Session:
     def _evict_stale_groups(self) -> None:
         """Expire unrepaired/no-marker groups and late-arrival dedup state."""
         now = time.monotonic()
-        unblocked_ssrcs: set[int] = set()
-        for key, deadline in list(self._group_repair_deadline.items()):
-            if now >= deadline:
-                ssrc = self._drop_incomplete_group(
-                    key, reason="NACK/reorder timeout", now=now,
-                )
-                if ssrc is not None:
-                    unblocked_ssrcs.add(ssrc)
-        for key, started in list(self._group_arrival.items()):
-            if (key not in self._group_repair_deadline
-                    and now - started > _PENDING_GROUP_TTL_S):
-                if self._parameter_only_group(self._pending_groups.get(key, [])):
-                    self._flush_group(key)
-                    unblocked_ssrcs.add(key[0])
-                    continue
-                ssrc = self._drop_incomplete_group(
-                    key, reason="RTP marker timeout", now=now,
-                )
-                if ssrc is not None:
-                    unblocked_ssrcs.add(ssrc)
-        for ssrc in unblocked_ssrcs:
+        # Expiry wakes the ordered drain. Only the head can be judged
+        # against the last consumed marker. A queued successor may be intact.
+        due = {key[0] for key, deadline in self._group_repair_deadline.items()
+               if now >= deadline}
+        due.update(key[0] for key in self._group_arrival if self._marker_expired(key, now))
+        for ssrc in due:
             self._flush_ready_groups(ssrc)
+        if self._nack_retry:
+            self._retry_missing_packets(now)
         if self._recently_flushed:
             for k in [
                 k for k, t in self._recently_flushed.items()
@@ -2821,6 +2919,29 @@ class Session:
                 self._recently_flushed.pop(k, None)
 
     # ── sequence tracking + dynamic SSRC adoption ────────────────────
+
+    def _retry_missing_packets(self, now: float) -> None:
+        """Retry outstanding gaps once while a picture can still use them."""
+        active = {ssrc for ssrc, _ in self._pending_groups if ssrc in self._ssrc_to_tile}
+        retries: dict[int, set[int]] = defaultdict(set)
+        for key, detected in list(self._nack_retry.items()):
+            ssrc, seq = key
+            age = now - detected
+            if ssrc in active and age < _NACK_RETRY_S:
+                continue
+            del self._nack_retry[key]
+            if ssrc not in active or age >= _RTP_REPAIR_WAIT_S:
+                continue
+            marker = self._last_group_marker_seq.get(ssrc)
+            if marker is not None and not 0 < ((seq - marker) & 0xffff) < 0x8000:
+                continue
+            if seq not in self._nack_pending.get(ssrc, ()):
+                retries[ssrc].add(seq)
+        for ssrc, missing in retries.items():
+            self._nack_pending[ssrc].update(missing)
+            log.debug("Retrying NACK for %d missing video packets on %#x", len(missing), ssrc)
+        if retries:
+            self._tx_wakeup.set()
 
     def _track_seq(self, ssrc: int, seq: int) -> None:
         prev = self._max_seq.get(ssrc)
@@ -2842,31 +2963,59 @@ class Session:
             # cancel that request; the group repair path will decide whether
             # the access unit is now complete.
             self._nack_pending[ssrc].discard(seq)
+            self._nack_retry.pop((ssrc, seq), None)
             return
         # Forward jump → record any skipped seqs as NACK candidates.
         # Do not mark the decoder broken yet: this may be ordinary UDP reorder,
         # and the short group repair window gives NACK a chance to fill it.
         # Only `_drop_incomplete_group` escalates after that window expires.
         tile_idx = self._ssrc_to_tile.get(ssrc)
-        had_loss = False
-        for missed in range(1, min(diff, 32)):
-            lost = (prev + missed) & 0xFFFF
-            self._nack_pending[ssrc].add(lost)
-            self._lost_pkts += 1
-            had_loss = True
-            if tile_idx is not None and tile_idx < len(self._lost_pkts_per_tile):
-                self._lost_pkts_per_tile[tile_idx] += 1
-        if had_loss:
-            wake = getattr(self, "_tx_wakeup", None)
-            if wake is not None:
-                wake.set()
+        if diff > 1:
+            count = min(diff - 1, _MAX_NACK_GAP)
+            missing = {(prev + offset) & 0xffff for offset in range(1, count + 1)}
+            self._nack_pending[ssrc].update(missing)
+            self._lost_pkts += count
+            if tile_idx is not None:
+                if tile_idx < len(self._lost_pkts_per_tile):
+                    self._lost_pkts_per_tile[tile_idx] += count
+                for lost in missing:
+                    self._nack_retry[ssrc, lost] = self._last_video_pkt_t
+            self._tx_wakeup.set()
         if seq < prev:
             self._roc[ssrc] += 1
         self._max_seq[ssrc] = seq
 
-    def _note_unknown_ssrc(self, ssrc: int) -> None:
+    def _matches_resize_sps(self, payload: bytes) -> bool:
+        """Recognize the new single-picture encoder before its first IDR."""
+        if (not self._needs_param_harvest or self._video_codec != "hevc"
+                or self.num_tiles != 1 or len(payload) < 3
+                or hevc_nal_type(payload[0]) not in (33, 48)):
+            return False
+        from .media.hevc_rps import parse_sps
+        from .media.bitstream import remove_emulation_prevention
+        from .protocol.offers import tiles_per_frame
+
+        if tiles_per_frame() != 1:
+            return False
+        for nalu in reassemble_group([payload], has_donl=False):
+            if len(nalu) < 3 or hevc_nal_type(nalu[0]) != 33:
+                continue
+            try:
+                sps = parse_sps(remove_emulation_prevention(nalu[2:]))
+            except Exception:
+                continue  # Fall back to normal packet-count and stall checks.
+            if (sps.pic_width_in_luma_samples, sps.pic_height_in_luma_samples) == self.canvas_dims:
+                return True
+        return False
+
+    def _note_unknown_ssrc(self, ssrc: int, payload: bytes = b"") -> None:
         if ssrc in self._ssrc_to_tile or self._video_decryptor is None:
             return
+        if ssrc in self._ssrc_blacklist:
+            return
+        # The old stream can still have published within the stall window.
+        # Without this exception we discard the new encoder's parameter burst.
+        resize_match = self._matches_resize_sps(payload)
         # Adopt only when we have no working group OR the current
         # group has been silent for `_SSRC_ADOPT_STALL_S`. The earlier
         # "first_adoption skips stall" check was wrong: it gated on
@@ -2884,7 +3033,13 @@ class Session:
             self._last_publish_t > 0.0
             and now - self._last_publish_t < _SSRC_ADOPT_STALL_S
         )
-        if have_active_group and recently_published:
+        # On a confirmed resize, old-size output is no evidence of a healthy
+        # new stream. Only fast-track a newly seen single-picture source,
+        # never a secondary tier already broadcasting before the resize.
+        previous_sources = getattr(self, "_pre_resize_ssrcs", None)
+        fresh_source = (self._needs_param_harvest and previous_sources is not None
+                        and ssrc not in previous_sources and self.num_tiles == 1)
+        if have_active_group and recently_published and not (resize_match or fresh_source):
             return
         # Once at least 4 unknown SSRCs each have ≥N packets, swap maps
         # and request fresh IDRs. Skip any SSRC that's been part of a
@@ -2892,7 +3047,9 @@ class Session:
         # where Apple dual-broadcasts and we keep flipping back to a
         # group we already abandoned.
         counts = self._video_decryptor.ssrc_counts
-        candidates = sorted(
+        if fresh_source and not resize_match and counts.get(ssrc, 0) < _DYNAMIC_SSRC_PACKET_THRESHOLD:
+            return
+        candidates = [ssrc] if resize_match or fresh_source else sorted(
             s for s in counts
             if s not in self._ssrc_to_tile
             and s not in self._ssrc_blacklist
@@ -2934,10 +3091,15 @@ class Session:
         # Blacklist the previously-adopted group so we never go back.
         self._ssrc_blacklist.update(self._ssrc_to_tile.keys())
         self._ssrc_to_tile = new_map
+        # The layout refresh can target the old encoder just before the new
+        # SSRCs appear. Its cooldown must not block the first request for
+        # the new parameter sets, or we wait a full recovery retry interval.
+        self._last_fir_per_tile = {}
         # Keep the authoritative tile count in step with the adopted
         # group so num_tiles (and the frontend's per-tile loops) track a
         # mid-session tile-count change rather than the connect-time value.
         self._observed_tile_count = len(new_map)
+        self._await_hevc_root = self._video_codec == "hevc" and want == 1
         self._last_ssrc_adopt_ts = now
         # Grace window: pretend frames just flowed so the frame-flow gate
         # gives the new mapping ~0.5 s to start producing before we
@@ -2950,9 +3112,14 @@ class Session:
             # param sets are stale (old resolution) and would make
             # the restarted decoder reject all frames.
             if self._needs_param_harvest:
+                self._pre_resize_ssrcs = None
                 log.info("SSRC adoption deferred — waiting for param harvest")
                 self._dpb_error_window.clear()
-                self.request_fir()
+                if not resize_match:
+                    self.request_fir()
+                # A request sent while the encoder is starting may go
+                # unanswered. Retry once before the normal one-second cycle.
+                self._resize_retry_at = time.monotonic() + self._FIR_MIN_INTERVAL_S
             else:
                 # Restart the decoder + FIR for the new tiles. We tried
                 # skipping the restart to avoid a 1.5–6 s outage, but
@@ -2976,8 +3143,9 @@ class Session:
                 # NOTE: read the prior restart time BEFORE stamping `now`,
                 # otherwise the gap is always 0 and the restart never fires.
                 last_restart = self._last_decoder_restart_t
-                independent_hevc = (self._video_codec == "hevc"
-                                    and hevc_chroma() == "420" and want == 1)
+                # A single-picture encoder has its own reference history
+                # regardless of chroma, including HDR 4:4:4 on CUDA.
+                independent_hevc = self._await_hevc_root
                 must_restart = (
                     self._video_codec == "avc"
                     or independent_hevc
@@ -3034,8 +3202,7 @@ class Session:
             # 101 = AAC-ELD-SBR). Counted here, pre-queue and alongside the ctrl
             # total, so audio+rtcp always sums to ctrl even if the process queue
             # later drops packets under load.
-            if (len(pkt) >= 2 and (pkt[0] & 0xC0) == 0x80
-                    and 64 <= (pkt[1] & 0x7F) <= 95):
+            if _is_muxed_rtcp(pkt):
                 self._rx_pkts_rtcp += 1
                 self._rx_bytes_rtcp += len(pkt)
             else:
@@ -3056,12 +3223,9 @@ class Session:
                 pkt = q.get(timeout=_UDP_RECV_TIMEOUT_S)
             except queue.Empty:
                 continue
-            # Classify: RTP version-2 + non-RTCP PT = audio RTP packet.
-            if (
-                len(pkt) >= 2
-                and (pkt[0] & 0xC0) == 0x80
-                and not (200 <= (pkt[1] & 0x7F) <= 207)
-            ):
+            if len(pkt) < 2 or (pkt[0] & 0xC0) != 0x80:
+                continue
+            if not _is_muxed_rtcp(pkt):
                 self._handle_audio_rtp(pkt)
                 continue
             # Otherwise SRTCP.
@@ -3432,6 +3596,12 @@ class Session:
                             # the AVC path leaves `_needs_param_harvest` set
                             # forever → SSRC adoption defers indefinitely → gray.
                             if self._video_codec != "avc":
+                                self._resize_retry_at = None
+                                self._pre_resize_ssrcs = (
+                                    set(self._video_decryptor.ssrc_counts)
+                                    if self._video_decryptor is not None and self.num_tiles == 1
+                                    else None
+                                )
                                 self._needs_param_harvest = True
                                 # Start a clean harvest — discard any stale
                                 # accumulators from a prior (old-resolution)
@@ -3534,6 +3704,7 @@ class Session:
 
         # 3) Defer FIR to the TX thread.
         self._needs_post_layout_fir = True
+        self._tx_wakeup.set()
 
     def _send_cursor_rearm(self) -> None:
         """Re-arm the daemon's TCP cursor pseudo-encoding (enc 1104) sender so
@@ -3747,7 +3918,15 @@ class Session:
         except Exception:
             pass
 
+    def _retry_resize_if_due(self, now: float) -> None:
+        deadline = self._resize_retry_at
+        if deadline is not None and now >= deadline:
+            self._resize_retry_at = None
+            if self._needs_param_harvest:
+                self.request_fir()
+
     def _tx_loop(self) -> None:
+        last_profile = time.monotonic()
         while not self._stop_evt.is_set():
             # Clear before processing so a wake raised during this tick remains
             # set for the wait below; clearing after wait can lose that race
@@ -3755,20 +3934,23 @@ class Session:
             self._tx_wakeup.clear()
             self._tx_tick += 1
             try:
+                # Repair requests have a shorter deadline than periodic reports.
+                self._drain_pending_nack()
                 self._send_heartbeat()
                 self._send_rr_and_maybe_sr()
                 if self._needs_post_layout_fir:
                     self._needs_post_layout_fir = False
                     self.request_fir()
-                # NACK first: a promptly repaired packet avoids the FIR/context
-                # recovery path entirely.
-                self._drain_pending_nack()
+                self._retry_resize_if_due(time.monotonic())
                 self._drain_pending_fir()
                 self._maybe_reanchor_d3d11va_avc()
                 self._check_stall()
                 self._maybe_poll_cursor()
-                if self._tx_tick % _TX_PROFILE_EVERY_N_TICKS == 0:
-                    self._log_profile_snapshot()
+                now = time.monotonic()
+                elapsed = now - last_profile
+                if elapsed >= _PROFILE_INTERVAL_S:
+                    last_profile = now
+                    self._log_profile_snapshot(elapsed)
             except Exception as e:
                 log.debug("tx loop tick error: %s", e)
             self._tx_wakeup.wait(_TX_INTERVAL_S)
@@ -3794,6 +3976,52 @@ class Session:
             "rtcp_kbps": round((rb - lrb) * 8 / elapsed / 1_000, 1),
         }
 
+    @staticmethod
+    def _frame_rates(counts: list[int], previous: list[int], elapsed: float) -> list[float]:
+        """A tile layout change or decoder restart resets all frame counters."""
+        if len(counts) != len(previous) or any(n < p for n, p in zip(counts, previous)):
+            delta = counts
+        else:
+            delta = [n - p for n, p in zip(counts, previous)]
+        return [round(n / elapsed, 1) for n in delta]
+
+    def _network_snapshot(self, elapsed: float) -> dict:
+        """Sample the same counters once for the log and either frontend."""
+        video, ctrl, tcp = self._rx_pkts_video, self._rx_pkts_ctrl, self._rx_pkts_tcp
+        video_bytes, ctrl_bytes = self._rx_bytes_video, self._rx_bytes_ctrl
+        tx = self._input.tx_pkts if self._input is not None else 0
+        prev_video, prev_ctrl, prev_tcp = self._last_rx_pkts
+        prev_video_bytes, prev_ctrl_bytes = self._last_rx_bytes
+        prev_tx = self._last_tx_pkts
+        self._last_rx_pkts = video, ctrl, tcp
+        self._last_rx_bytes = video_bytes, ctrl_bytes
+        self._last_tx_pkts = tx
+        audio = self._audio_rtcp_rates(elapsed)
+        if elapsed <= 0:
+            return {}  # First browser sample only seeds the counters.
+
+        loss = self._lost_pkts
+        return {
+            "uptime_s": time.time() - self._connect_wall_ts if self._connect_wall_ts > 0 else 0.0,
+            "loss_total": loss,
+            "loss_unmapped": loss - sum(self._lost_pkts_per_tile),
+            "udp_q": {
+                "video": {"depth": self._video_q.qsize(), "cap": _UDP_DRAIN_QUEUE_MAX,
+                          "drop": self._video_q_dropped},
+                "ctrl": {"depth": self._ctrl_q.qsize(), "cap": _UDP_DRAIN_QUEUE_MAX,
+                         "drop": self._ctrl_q_dropped},
+            },
+            "rx": {
+                "video_pps": round((video - prev_video) / elapsed, 1),
+                "video_mbps": round((video_bytes - prev_video_bytes) * 8 / elapsed / 1_000_000, 2),
+                "ctrl_pps": round((ctrl - prev_ctrl) / elapsed, 1),
+                "ctrl_kbps": round((ctrl_bytes - prev_ctrl_bytes) * 8 / elapsed / 1_000, 1),
+                "tcp_pps": round((tcp - prev_tcp) / elapsed, 2),
+                **audio,
+            },
+            "tx": {"pps": round((tx - prev_tx) / elapsed, 2)},
+        }
+
     def _publish_passthrough_snapshot(self) -> None:
         """Pass-through (browser) frontend: there's no local decoder, so the
         decode-centric snapshot below never runs and the TUI's panels go blank.
@@ -3805,62 +4033,19 @@ class Session:
         now = time.monotonic()
         last_t = self._last_passthrough_t
         self._last_passthrough_t = now
-        elapsed = now - last_t
-        rx_v = self._rx_pkts_video; rx_c = self._rx_pkts_ctrl; rx_t = self._rx_pkts_tcp
-        bv = self._rx_bytes_video; bc = self._rx_bytes_ctrl
-        tx = self._input.tx_pkts if self._input is not None else 0
-        last_rx_v, last_rx_c, last_rx_t = self._last_rx_pkts
-        last_bv, last_bc = self._last_rx_bytes
-        last_tx = self._last_tx_pkts
-        self._last_rx_pkts = (rx_v, rx_c, rx_t)
-        self._last_rx_bytes = (bv, bc)
-        self._last_tx_pkts = tx
-        ar = self._audio_rtcp_rates(elapsed)   # seeds baselines even on tick 1
-        # First tick (or no interval): baselines are now seeded; publish from
-        # the next call so the per-second rates are meaningful, not a spike.
-        if last_t <= 0 or elapsed <= 0:
-            return
-        loss_total = self._lost_pkts
-        loss_unmapped = loss_total - sum(self._lost_pkts_per_tile)
-        self._control.publish_snapshot({
-            "uptime_s": (time.time() - self._connect_wall_ts
-                         if self._connect_wall_ts > 0 else 0.0),
-            "decoder": "(no local decoder)",
-            "tiles": [],
-            "loss_total": loss_total,
-            "loss_unmapped": loss_unmapped,
-            "udp_q": {
-                "video": {"depth": self._video_q.qsize(),
-                          "cap": _UDP_DRAIN_QUEUE_MAX,
-                          "drop": self._video_q_dropped},
-                "ctrl":  {"depth": self._ctrl_q.qsize(),
-                          "cap": _UDP_DRAIN_QUEUE_MAX,
-                          "drop": self._ctrl_q_dropped},
-            },
-            "rx": {"video_pps": round((rx_v - last_rx_v) / elapsed, 1),
-                   "video_mbps": round((bv - last_bv) * 8 / elapsed / 1_000_000, 2),
-                   "ctrl_pps": round((rx_c - last_rx_c) / elapsed, 1),
-                   "ctrl_kbps": round((bc - last_bc) * 8 / elapsed / 1_000, 1),
-                   **ar,
-                   "tcp_pps": round((rx_t - last_rx_t) / elapsed, 2)},
-            "tx": {"pps": round((tx - last_tx) / elapsed, 2)},
-        })
+        network = self._network_snapshot(now - last_t if last_t > 0 else 0.0)
+        if network:
+            self._control.publish_snapshot({
+                **network, "decoder": "(no local decoder)", "tiles": [],
+            })
 
-    def _log_profile_snapshot(self) -> None:
-        """Per-tile decoded-frame counts + decoder path + adoption state.
-        Logged at INFO so it's visible without -v; cadence is the loop
-        tick multiplier so the volume stays manageable on long sessions."""
+    def _log_profile_snapshot(self, elapsed: float) -> None:
+        """Report decoded frames and network activity since the last sample."""
         if self._decoder is None:
             self._publish_passthrough_snapshot()
             return
         good = self._decoder.good_counts
-        baseline = self._last_profile_good if len(self._last_profile_good) == len(good) else [0] * len(good)
-        delta = [good[i] - baseline[i] for i in range(len(good))]
-        # `restart()` resets `good_counts` to zero; if delta is negative,
-        # the decoder was rebuilt since our last snapshot — treat the new
-        # values as the new baseline rather than reporting nonsense rates.
-        if any(d < 0 for d in delta):
-            delta = list(good)
+        rates = self._frame_rates(good, self._last_profile_good, elapsed)
         self._last_profile_good = list(good)
         # Per-tile loss delta over the same interval. Lets the operator
         # tell at a glance whether a stuck tile correlates with packet
@@ -3873,21 +4058,13 @@ class Session:
         )
         loss_delta = [max(0, lost[i] - last_lost[i]) for i in range(len(lost))]
         self._last_profile_lost_per_tile = list(lost)
-        elapsed = _TX_INTERVAL_S * _TX_PROFILE_EVERY_N_TICKS
-        rates = [round(d / elapsed, 1) for d in delta]
         # Clean (non-concealed) per-tile rate — the honest "real video"
         # signal. A tile with a high `rates` but ~0 `clean_rates` is GRAY:
         # it's churning concealed frames at full throughput. (good_count
         # counts concealed frames; clean_count does not.)
         clean = self._decoder.clean_counts
-        cbase = (self._last_profile_clean
-                 if len(self._last_profile_clean) == len(clean)
-                 else [0] * len(clean))
-        cdelta = [clean[i] - cbase[i] for i in range(len(clean))]
-        if any(d < 0 for d in cdelta):
-            cdelta = list(clean)
+        clean_rates = self._frame_rates(clean, self._last_profile_clean, elapsed)
         self._last_profile_clean = list(clean)
-        clean_rates = [round(d / elapsed, 1) for d in cdelta]
         # Per-tile KB/s — which screen band is eating the bandwidth.
         n_t = len(clean)
         tile_kbs = []
@@ -3895,33 +4072,13 @@ class Session:
             db = self._tile_bytes.get(ti, 0) - self._last_tile_bytes.get(ti, 0)
             tile_kbs.append(round(max(0, db) / elapsed / 1024, 1))
         self._last_tile_bytes = dict(self._tile_bytes)
-        # RX/TX rate deltas over the same interval.
-        rx_v = self._rx_pkts_video; rx_c = self._rx_pkts_ctrl; rx_t = self._rx_pkts_tcp
-        bv = self._rx_bytes_video; bc = self._rx_bytes_ctrl
-        tx = self._input.tx_pkts if self._input is not None else 0
-        last_rx_v, last_rx_c, last_rx_t = self._last_rx_pkts
-        last_bv, last_bc = self._last_rx_bytes
-        last_tx = self._last_tx_pkts
-        rx_v_pps = round((rx_v - last_rx_v) / elapsed, 1)
-        rx_c_pps = round((rx_c - last_rx_c) / elapsed, 1)
-        rx_t_pps = round((rx_t - last_rx_t) / elapsed, 2)
-        tx_pps = round((tx - last_tx) / elapsed, 2)
-        rx_v_mbps = round((bv - last_bv) * 8 / elapsed / 1_000_000, 2)
-        rx_c_kbps = round((bc - last_bc) * 8 / elapsed / 1_000, 1)
-        self._last_rx_pkts = (rx_v, rx_c, rx_t)
-        self._last_rx_bytes = (bv, bc)
-        self._last_tx_pkts = tx
-        ar = self._audio_rtcp_rates(elapsed)
+        network = self._network_snapshot(elapsed)
+        rx = network["rx"]
+        queues = network["udp_q"]
         cursor_age = (
             time.monotonic() - self._cursor_last_t
             if self._cursor_last_t > 0 else -1.0
         )
-        # Aggregate loss across ALL SSRCs (including unmapped ones not
-        # in _ssrc_to_tile). Subtract per-tile mapped loss to see how
-        # much went to unmapped — non-zero unmapped loss during a gray
-        # event means Apple is publishing extra SSRC groups we ignore.
-        loss_total = self._lost_pkts
-        loss_unmapped = loss_total - sum(self._lost_pkts_per_tile)
         # Per-tile NALU-type histogram delta. Surfaces e.g. "tile 2
         # stopped getting nt=20 IDRs from minute X" or "burst of nt=39
         # SEI right before the gray".
@@ -3949,7 +4106,7 @@ class Session:
         types_str = " ".join(
             f"{t:02x}:{n}" for t, n in sorted(self._rx_msg_type_counts.items())
         )
-        decoder_name = self._decoder._hw_name or "software"
+        decoder_name = self._decoder.hw_accel or "software"
         # SSRCs-per-group = tiles (4 for HEVC tiled, 1 for AVC/browser single
         # picture); hardcoding 4 made ssrc_groups read 0 on the 1-tile stream.
         ssrc_groups = (
@@ -3986,15 +4143,13 @@ class Session:
             decoder_name,
             good, rates, clean_rates, sorted(self._decoder.bad_tiles), tile_kbs, loss_delta,
             self._ltr_acks_sent, ltr_far, ltr_dist, ltr_miss,
-            loss_total, loss_unmapped,
+            network["loss_total"], network["loss_unmapped"],
             ssrc_groups,
             last_publish_age,
-            self._video_q.qsize(), _UDP_DRAIN_QUEUE_MAX, self._video_q_dropped,
-            self._ctrl_q.qsize(), _UDP_DRAIN_QUEUE_MAX, self._ctrl_q_dropped,
-            rx_v_pps, int(rx_v_mbps),
-            rx_c_pps, rx_c_kbps,
-            rx_t_pps,
-            tx_pps,
+            queues["video"]["depth"], queues["video"]["cap"], queues["video"]["drop"],
+            queues["ctrl"]["depth"], queues["ctrl"]["cap"], queues["ctrl"]["drop"],
+            rx["video_pps"], int(rx["video_mbps"]),
+            rx["ctrl_pps"], rx["ctrl_kbps"], rx["tcp_pps"], network["tx"]["pps"],
             cursor_age_ms,
             self._cursor_msgs_processed,
             types_str,
@@ -4006,32 +4161,14 @@ class Session:
         # control.py.
         if self._control is not None:
             self._control.publish_snapshot({
-                "uptime_s": (
-                    time.time() - self._connect_wall_ts
-                    if self._connect_wall_ts > 0 else 0.0
-                ),
+                **network,
                 "decoder": decoder_name,
                 "tiles": [
                     {"frames": g, "fps": r, "loss_s": l}
                     for g, r, l in zip(good, rates, loss_delta)
                 ],
-                "loss_total": loss_total,
-                "loss_unmapped": loss_unmapped,
                 "ssrc_groups": ssrc_groups,
                 "last_publish_age_s": round(last_publish_age, 2),
-                "udp_q": {
-                    "video": {"depth": self._video_q.qsize(),
-                              "cap": _UDP_DRAIN_QUEUE_MAX,
-                              "drop": self._video_q_dropped},
-                    "ctrl":  {"depth": self._ctrl_q.qsize(),
-                              "cap": _UDP_DRAIN_QUEUE_MAX,
-                              "drop": self._ctrl_q_dropped},
-                },
-                "rx": {"video_pps": rx_v_pps, "video_mbps": rx_v_mbps,
-                       "ctrl_pps":  rx_c_pps, "ctrl_kbps":  rx_c_kbps,
-                       **ar,
-                       "tcp_pps":   rx_t_pps},
-                "tx": {"pps": tx_pps},
                 "cursor": {"age_ms": cursor_age_ms,
                            "count": self._cursor_msgs_processed},
                 "tcp_msg_types": {
@@ -4042,14 +4179,12 @@ class Session:
                     {str(t): n for t, n in d.items()}
                     for d in nalu_delta
                 ],
-                "decode_latency_ms": round(
-                    getattr(self._decoder, "decode_latency_ms", 0.0), 1
-                ) if self._decoder is not None else None,
+                "decode_latency_ms": round(self._decoder.decode_latency_ms, 1),
                 "decode_q": {
-                    "depth": getattr(self._decoder, "decode_queue_depth", 0),
-                    "cap": getattr(self._decoder, "decode_queue_cap", 512),
-                    "drop": getattr(self._decoder, "decode_queue_drops", 0),
-                } if self._decoder is not None else None,
+                    "depth": self._decoder.decode_queue_depth,
+                    "cap": self._decoder.decode_queue_cap,
+                    "drop": self._decoder.decode_queue_drops,
+                },
             })
 
     def _send_heartbeat(self) -> None:
@@ -4153,7 +4288,7 @@ class Session:
             if self._send_fir_for_tile(ti, log_per_tile=False):
                 sent.append(ti)
         if sent:
-            log.debug("FIR/PLI sent for tiles %s", sorted(sent))
+            log.info("FIR/PLI sent for tiles %s", sorted(sent))
         # Flush any pending gray-out aggregation that's older than the
         # debounce window so a single-tile event still surfaces if no
         # follow-up FIR fires.
@@ -4203,7 +4338,7 @@ class Session:
         try:
             sock.sendto(enc.protect(compound), (self._dest_host, self._ctrl_dest_port))
             if log_per_tile:
-                log.debug("FIR/PLI sent for tile %d (ssrc=0x%08x)", tile_idx, target_ssrc)
+                log.info("FIR/PLI sent for tile %d", tile_idx)
             if record_grayout:
                 self._record_grayout_tile(tile_idx, now)
             return True

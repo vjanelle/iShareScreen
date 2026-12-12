@@ -33,7 +33,9 @@ def test_burst_preserves_timestamps_when_tiles_have_unequal_counts(monkeypatch, 
                _packet(100, t(2), 2, a),
                _packet(100, t(3), 3, c),
                _packet(101, t(2), 0, b)]
-    burst = gather_initial_burst(packets, _Packets(), min_packets=0, settle_seconds=0, deadline_seconds=0)
+    monkeypatch.setattr("isharescreen.proxy.protocol.burst.time.sleep",
+                        lambda _: pytest.fail("already collected burst must not wait"))
+    burst = gather_initial_burst(packets, _Packets())
     expected = [(0, idr), (0, a), (1, b), (0, c), (1, d)]
     assert list(iter_burst_nalus(burst.tile_nalus)) == expected
     # Hardware fallback must retain the same order when replaying its cache.

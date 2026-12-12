@@ -500,10 +500,11 @@ def _phase_session_select(
 
 def _phase_handshake_plaintext(
     sock: socket.socket, advertise: AdvertiseDims, hdr: bool, curtain: bool,
+    *, alt_session: bool = False,
 ) -> None:
     """Send the messages that must arrive plaintext, before enc1103 takes
     effect: ViewerInfo (+ 0x12 / 0x0a Apple follow-ups), the optional
-    VirtualDisplay (skipped when `curtain=False`), and the first
+    VirtualDisplay (required for alternate logins or curtain mode), and the first
     SetEncodings. Returns nothing — purely sends.
 
     The VirtualDisplay (msg 0x1d SetDisplayConfiguration) is what
@@ -522,12 +523,14 @@ def _phase_handshake_plaintext(
     )
     time.sleep(_POST_VIEWERINFO_SETTLE_S)
 
-    if curtain:
+    # Alternate login requires the displayInfo login hint even with curtain
+    # disabled, otherwise the daemon may capture the console user's display.
+    if curtain or alt_session:
         sock.sendall(build_virtual_display(
             width=advertise.width,
             height=advertise.height,
             hidpi_scale=advertise.hidpi_scale,
-            hdr=hdr,
+            hdr=hdr, alt_user_login=alt_session,
         ))
     else:
         log.info("curtain=off — skipping SetDisplayConfiguration; "
@@ -769,35 +772,7 @@ def connect_and_negotiate(
             username=username, password=password, ecb_key=ecb_key,
         )
 
-    if alt_session:
-        # cmd=2 path: send a SetDisplayConfiguration with the alt-user
-        # login hint set (the 0x07 byte at displayInfo+0x99 — captured
-        # from Apple Screen Sharing.app traffic). Without that hint the
-        # daemon's `createLoginWindow=1` branch leaves
-        # `virtualDisplayCount=0` and the encoder targets the *console*
-        # user's screen instead of the alt-user vdisplay we just
-        # spawned. With it set, count=1 and the encoder picks up the
-        # correct `displayID to capture`.
-        sock.sendall(
-            build_viewer_info(
-                app_id=2, app_ver=(6, 1, 0),
-                os_ver=APPLE_VIEWER_OS_VER,
-                command_mask=APPLE_VIEWER_COMMAND_MASK,
-                extra=b"",
-            )
-            + APPLE_0X12_FOLLOWUP
-        )
-        time.sleep(_POST_VIEWERINFO_SETTLE_S)
-        sock.sendall(build_virtual_display(
-            width=advertise.width,
-            height=advertise.height,
-            hidpi_scale=advertise.hidpi_scale,
-            hdr=hdr,
-            alt_user_login=True,
-        ))
-        sock.sendall(build_set_encodings(HP_ENCODINGS_FULL))
-    else:
-        _phase_handshake_plaintext(sock, advertise, hdr, curtain=curtain)
+    _phase_handshake_plaintext(sock, advertise, hdr, curtain=curtain, alt_session=alt_session)
 
     cipher = _phase_enable_enc1103(sock, ecb_key)
     leftover_msgs: list[bytes] = []

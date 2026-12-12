@@ -285,6 +285,11 @@ class FrameQualityGate:
                           tile_idx, self._cycle_count[tile_idx])
 
     # -- IDR observation hook -------------------------------------------
+    def mark_shared_idr(self, *, suspicious: bool = False) -> None:
+        """A base-stream keyframe refreshes all tiles sharing the reference buffer."""
+        for tile in range(self._num_tiles):
+            self.mark_idr_observed(tile, suspicious=suspicious)
+
     def mark_idr_observed(self, tile_idx: int, *, suspicious: bool = False) -> None:
         """Decoder calls this when an IDR NAL (unit type 16-21) is
         fed for this tile. Half of the two-condition clear; the other
@@ -407,6 +412,14 @@ class FrameQualityGate:
         if not self._keyframe_required:
             return set()
         now = self._time.monotonic()
+        # The retry timer (1 s) can fire before the quiet window (1.5 s)
+        # closes. Give a clean single-picture IDR time to settle, unless a
+        # newer concealment appeared. Never defer the first request.
+        if (self._num_tiles == 1 and self._fir_attempts[0]
+                and 0 in self._idr_observed and self._states[0].bad_streak == 0
+                and self._last_unreliable_concealment_t <= self._idr_observed_at[0]
+                and now - self._last_unreliable_concealment_t < self._RECOVERY_QUIET_S):
+            return set()
         # Past the cap, retry at the slow cadence instead of giving up, so
         # a stream grayed by a loss burst self-heals the moment the loss
         # clears (no manual force-IDR needed). `mark_clean` resets `_fir_attempts` on

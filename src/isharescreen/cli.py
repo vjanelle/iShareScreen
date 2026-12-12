@@ -198,6 +198,10 @@ def _make_parser() -> argparse.ArgumentParser:
         ),
     )
     g.add_argument(
+        "--video-mbps", type=int, choices=(60, 75, 100),
+        help="experimental mode-7 video offer in Mbps (default 60). The host sets the actual rate",
+    )
+    g.add_argument(
         "--list-decoders", action="store_true",
         help=("print the decoder capability matrix (with live availability on "
               "this machine) and exit"),
@@ -487,6 +491,10 @@ def _run_frontend(config: SessionConfig, args: argparse.Namespace) -> int:
     WebCodecs, H.264 pass-through) since every machine has a browser; the
     native wgpu/desktop viewer stays available via --frontend desktop."""
     if args.frontend == "desktop":
+        if sys.platform == "win32" and config.hdr:
+            # Keep HDR updates together. Negotiation and RTP parsing both
+            # read this setting to agree on single-picture framing.
+            os.environ.setdefault("ISS_TILES_PER_FRAME", "1")
         # Preserve the native both-bank offer for hardware 4:4:4. Hardware
         # 4:2:0 needs the constrained HEVC offer; otherwise use H.264.
         if args.codec == "auto" and "ISS_VIDEO_CODEC" not in os.environ:
@@ -561,6 +569,8 @@ def main(argv: Optional[list[str]] = None) -> int:
         _os.environ["ISS_DECODER"] = args.decoder
     if args.codec and args.codec != "auto":
         os.environ["ISS_VIDEO_CODEC"] = args.codec
+    if args.video_mbps is not None:
+        os.environ["ISS_VIDEO_MBPS"] = str(args.video_mbps)
     signal.signal(signal.SIGINT, signal.default_int_handler)
 
     # Surface tracebacks for any thread that crashes — without this,

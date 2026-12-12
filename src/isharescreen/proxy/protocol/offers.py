@@ -85,15 +85,10 @@ def _read_varint(data: bytes, pos: int) -> tuple[int, int]:
     return val, pos
 
 
-# ── audio f9 codec entries ────────────────────────────────────────────
-
-# Apple's canonical f9 audio-config tier list. f1 is the entry kind:
-#   0       primary tier with a network bitrate cap (f2 = bps, f3 = buffer cap)
-#   16/4/1  codec-specific markers (CELT-NB, SILK, etc.)
-#   4074    header marker
-# 75M and 100M are HP tiers Sequoia's stock AVConference omits; we always
-# emit them so the server picks an HP tier.
-_AUDIO_F9_TIERS: tuple[tuple[int, int, Optional[int]], ...] = (
+# Audio and video share field 9. Kind 0 carries a rate in bits/s and a
+# connection marker. Each marker has a distinct rate.
+_VIDEO_RATE_MARKER = 262144
+_BANDWIDTH_ENTRIES: tuple[tuple[int, int, Optional[int]], ...] = (
     (0,    40_000_000,  12288),       # 40M
     (0,     6_000_000, 131072),       # 6M
     (4074,        0,    16384),       # header marker
@@ -101,31 +96,47 @@ _AUDIO_F9_TIERS: tuple[tuple[int, int, Optional[int]], ...] = (
     (0,    75_000_000, 524288),       # 75M CELT-FB ← HP tier
     (0,    20_000_000,  98304),       # 20M
     (4,         6500,    None),       # SILK 6500
-    (0,    60_000_000, 262144),       # 60M
+    (0,    60_000_000, _VIDEO_RATE_MARKER),
     (1,          299,    None),       # 299
     (0,   100_000_000, 1048576),      # 100M CELT-FB ← HP tier
 )
 
 
-def _build_audio_f9_entry(f1: int, f2: int, f3: Optional[int]) -> bytes:
+def _build_bandwidth_entry(f1: int, f2: int, f3: Optional[int]) -> bytes:
     body = b"\x08" + _varint(f1) + b"\x10" + _varint(f2)
     if f3 is not None:
         body += b"\x18" + _varint(f3)
     return b"\x4a" + _varint(len(body)) + body
 
 
-_APPLE_AUDIO_F9 = b"".join(_build_audio_f9_entry(*t) for t in _AUDIO_F9_TIERS)
+def _bandwidth_settings(mode: int) -> bytes:
+    """Keep the native table except for an explicit mode-7 experiment."""
+    override = _os.environ.get("ISS_VIDEO_MBPS")
+    if mode == 7 and override is not None and override not in ("60", "75", "100"):
+        raise ValueError("ISS_VIDEO_MBPS must be 60, 75, or 100")
+    if mode == 9 and override is not None:
+        log.info("Ignoring ISS_VIDEO_MBPS for Nearby video (mode 9)")
+    entries = bytearray()
+    for kind, rate, marker in _BANDWIDTH_ENTRIES:
+        if mode == 9 and marker == 12288:
+            marker = 4096
+        elif mode == 7 and marker == _VIDEO_RATE_MARKER:
+            if override is not None:
+                rate = int(override) * 1_000_000
+            log.info("Video bandwidth offer: mode=7 marker=%d rate=%d Mbps%s",
+                     marker, rate // 1_000_000, " (experimental)" if rate > 60_000_000 else "")
+        entries += _build_bandwidth_entry(kind, rate, marker)
+    return bytes(entries)
 
 
 # ── HEVC + AVC parameter strings ──────────────────────────────────────
 
 # `LTR;` advertises the long-term-reference capability. LTRP is ON by default
-# for HEVC (set ISS_LTRP=0 to disable). It must stay OFF for AVC: the H.264
+# for tiled HEVC (set ISS_LTRP=0 to disable). It must stay OFF for AVC: the H.264
 # decoder has no clean DONL to acknowledge, so advertising the feature there is
 # a protocol mismatch. Live diagnostics showed that Apple can still use its own
 # H.264 long-term references with LTRP disabled; SSRC-generation mixing, not
 # this capability bit alone, caused the observed 17-picture DPB overflow.
-import os as _os
 _HEVC_PARAMS_LTR = (
     b"FLS;MS:-1;LF:-1;LTR;CABAC;POS:0;EOD:1;HTS:2;RR:3;"
     b"AR:16/9,5/8;XR:16/9,5/8;"
@@ -146,7 +157,9 @@ def _ltrp_enabled_for_codec(codec: str) -> bool:
     Evaluate this at offer-build time rather than module import time: the CLI
     resolves ``--codec`` after importing the protocol modules.
     """
-    return codec != "avc" and _os.environ.get("ISS_LTRP", "1") != "0"
+    # Single-picture HEVC omits the DONL that each acknowledgment echoes.
+    return (codec != "avc" and tiles_per_frame() > 1
+            and _os.environ.get("ISS_LTRP", "1") != "0")
 
 
 def _build_remote_endpoint_info() -> bytes:
@@ -311,20 +324,12 @@ def _build_mediablob(
     else:
         raise ValueError(f"unsupported negotiation mode {mode}")
 
-    bandwidth_tiers = _APPLE_AUDIO_F9
-    if mode == 9:
-        # Nearby's arbiter looks for bit 12 (4096), not the RemoteDesktop
-        # connection marker (12288). Its documented maximum is 40 Mbit/s.
-        bandwidth_tiers = b"".join(
-            _build_audio_f9_entry(kind, bitrate, 4096 if cap == 12288 else cap)
-            for kind, bitrate, cap in _AUDIO_F9_TIERS
-        )
     return (
         _field_varint(1, 1) + _field_varint(2, 1)
         + desc_field
         + _field_bytes(6, f"iShareScreen {__version__}".encode("ascii"))
         + _field_varint(8, 0)
-        + bandwidth_tiers
+        + _bandwidth_settings(mode)
         + _field_varint(13, timestamp)
         + _field_varint(14, 2) + _field_varint(16, 0) + _field_varint(18, 1)
     )
@@ -392,6 +397,24 @@ def extract_offer_ssrc(offer_plist: bytes, *, is_video: bool) -> Optional[int]:
         else:
             break
     return None
+
+
+def _answer_bandwidth(blob: bytes) -> str:
+    """Report advertised rate entries without inferring an active bitrate."""
+    from .audio_negotiation import _proto_fields
+
+    entries = []
+    try:
+        for number, value in _proto_fields(blob):
+            if number != 9 or not isinstance(value, bytes):
+                continue
+            entry = dict(_proto_fields(value))
+            rate, marker = entry.get(2), entry.get(3)
+            if entry.get(1) == 0 and isinstance(rate, int) and isinstance(marker, int):
+                entries.append(f"{marker}={rate / 1_000_000:g}")
+    except ValueError:
+        return "unparseable"
+    return ", ".join(entries) or "absent"
 
 
 def extract_canvas_dims(answer_msg: bytes) -> tuple[int, int, int]:
@@ -491,6 +514,7 @@ def extract_canvas_dims(answer_msg: bytes) -> tuple[int, int, int]:
             else:
                 break
         if cw and ch:
+            log.info("Video answer bandwidth (marker=Mbps): %s", _answer_bandwidth(dec))
             log.info("video answer: canvas=%dx%d tiles=%d payloads=%s pixel-format bitmap=%s",
                      cw, ch, ct, selected_payloads,
                      "missing" if selected_formats is None else hex(selected_formats))

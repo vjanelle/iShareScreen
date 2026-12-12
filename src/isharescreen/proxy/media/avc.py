@@ -36,6 +36,7 @@ from .decode_common import (
     _NAL_START_CODE, _TileSlot, _av_frame_to_tile, chroma_trace,
 )
 from .tiles import TileFrame, iter_burst_nalus
+from .decoder_base import DecoderStatus
 from .quality_gate import FrameQualityGate
 
 log = logging.getLogger(__name__)
@@ -183,7 +184,7 @@ def _nal_is_keyframe(nalu: bytes) -> bool:
     return False
 
 
-class AvcDecoder:
+class AvcDecoder(DecoderStatus):
     def __init__(
         self,
         num_tiles: int,
@@ -430,8 +431,7 @@ class AvcDecoder:
             # error) can never satisfy mark_clean's IDR-observed condition, so
             # it FIR-storms / grays out forever even as fresh IDRs arrive.
             if is_key:
-                for _t in range(self.num_tiles):
-                    self._gate.mark_idr_observed(_t)
+                self._gate.mark_shared_idr()
             pkt = av.Packet(_NAL_START_CODE + nb)
             pts = self._next_pts
             pkt.pts = pts
@@ -477,10 +477,11 @@ class AvcDecoder:
                     self._decode_latency_ms = (
                         0.1 * latency_ms + 0.9 * self._decode_latency_ms
                     )
+                if self._reject_corrupt_frame(ti, frame):
+                    continue
                 if not self._dpb_ready:
                     self._dpb_ready = True
-                    for _t in range(self.num_tiles):
-                        self._gate.mark_idr_observed(_t)
+                    self._gate.mark_shared_idr()
                 slot = self._tiles[ti]
                 with slot.lock:
                     slot.raw_frame = frame
@@ -548,34 +549,13 @@ class AvcDecoder:
             slot.last_evaluated_count = count
         if tile_frame is None:
             return None
-        if had_error:
-            self._gate.mark_decode_error(tile_idx)
-        else:
-            self._gate.mark_clean(tile_idx)
-            with slot.lock:
-                slot.clean_count += 1
+        self._gate.mark_clean(tile_idx)
+        with slot.lock:
+            slot.clean_count += 1
         chroma_trace(tile_idx, tile_frame, had_error)
         if not self._gate.should_publish(tile_idx, tile_frame):
             return None
         return tile_frame
-
-    def consume_fir_request(self) -> set:
-        return self._gate.consume_fir_request()
-
-    def tile_state(self, tile_idx: int):
-        return self._gate.tile_state(tile_idx)
-
-    @property
-    def hw_accel(self) -> Optional[str]:
-        return self._hw_name
-
-    @property
-    def bad_tiles(self) -> set:
-        return self._gate.bad_tiles
-
-    @property
-    def decode_latency_ms(self) -> float:
-        return self._decode_latency_ms
 
     @property
     def decode_queue_depth(self) -> int:
@@ -584,10 +564,6 @@ class AvcDecoder:
     @property
     def decode_queue_cap(self) -> int:
         return 512
-
-    @property
-    def decode_queue_drops(self) -> int:
-        return self._queue_full_drops
 
     @property
     def recovery_diagnostics(self) -> dict[str, object]:
@@ -610,14 +586,6 @@ class AvcDecoder:
             "reference_resets": self._reference_reset_count,
         }
 
-    @property
-    def good_counts(self) -> list:
-        return [t.good_count for t in self._tiles]
-
-    @property
-    def clean_counts(self) -> list:
-        return [t.clean_count for t in self._tiles]
-
     def mark_reference_chain_broken(self, trigger: str = "") -> None:
         """Arm loss recovery without touching libav from its log callback.
 
@@ -633,6 +601,14 @@ class AvcDecoder:
         self._reference_reset_pending = True
         self._await_key = True
 
+    def _release_codec_locked(self) -> None:
+        if self._codec is not None:
+            try:
+                self._codec.close()
+            except Exception:
+                pass
+            self._codec = None
+
     def _close_codec_context_locked(self) -> None:
         """Clear only codec/DPB state; caller holds ``_codec_lock``.
 
@@ -640,12 +616,7 @@ class AvcDecoder:
         FIR request cannot clear until the newly seeded decoder publishes a
         clean frame.
         """
-        if self._codec is not None:
-            try:
-                self._codec.close()
-            except Exception:
-                pass
-            self._codec = None
+        self._release_codec_locked()
         self._pts_to_tile.clear()
         self._pts_submit_t.clear()
         self._dpb_ready = False
@@ -670,9 +641,4 @@ class AvcDecoder:
 
     def close(self) -> None:
         with self._codec_lock:
-            if self._codec is not None:
-                try:
-                    self._codec.close()
-                except Exception:
-                    pass
-                self._codec = None
+            self._release_codec_locked()

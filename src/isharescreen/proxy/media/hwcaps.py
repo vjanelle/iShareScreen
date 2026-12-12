@@ -20,8 +20,7 @@ log = logging.getLogger(__name__)
 _HEVC444_SAMPLE = files(__package__).joinpath("samples/hevc444-idr.hevc").read_bytes()
 _HEVC420_SAMPLE = files(__package__).joinpath("samples/hevc420-idr.hevc").read_bytes()
 
-# Per-platform hwaccel candidates to probe, in priority order — mirrors the
-# decoder's own list in hevc.py so the probe tests what production would use.
+# Shared preference order for HEVC probing and decoder creation.
 _PROBE_HWACCELS: dict[str, tuple[str, ...]] = {
     "darwin": ("videotoolbox",),
     # NVDEC handles HEVC 4:4:4 on NVIDIA GPUs and avoids the D3D11VA
@@ -32,6 +31,10 @@ _PROBE_HWACCELS: dict[str, tuple[str, ...]] = {
 }
 
 _cache: dict[str, bool] = {}
+
+
+def hevc_hwaccels() -> tuple[str, ...]:
+    return _PROBE_HWACCELS.get(sys.platform, _PROBE_HWACCELS["*"])
 
 
 def _probe_one(hwaccel_type: str, *, chroma: str = "444") -> bool:
@@ -73,7 +76,7 @@ def _probe_one(hwaccel_type: str, *, chroma: str = "444") -> bool:
 def supports_hevc420_hwdecode() -> bool:
     """Cached real hardware decode probe; software fallback never counts."""
     if "420" not in _cache:
-        hwaccels = _PROBE_HWACCELS.get(sys.platform, _PROBE_HWACCELS["*"])
+        hwaccels = hevc_hwaccels()
         _cache["420"] = any(_probe_one(h, chroma="420") for h in hwaccels)
     return _cache["420"]
 
@@ -108,7 +111,7 @@ def hevc444_decode_method() -> "str | None":
     if sys.platform == "darwin":
         method = "libav"          # native VideoToolbox path (vtdecode.py)
     else:
-        hwaccels = _PROBE_HWACCELS.get(sys.platform, _PROBE_HWACCELS["*"])
+        hwaccels = hevc_hwaccels()
         if any(_probe_one(h) for h in hwaccels):
             method = "libav"
         elif _qsv_hevc444():

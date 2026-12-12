@@ -1,9 +1,9 @@
 from __future__ import annotations
 
 import plistlib
-import struct
 import zlib
 
+from .binary import be_u16, be_u32
 
 ADAPTIVE_RECT_ENCODING_NAMES: dict[int, str] = {
     0x000003EA: "RFBMediaStreamMessage3",
@@ -14,18 +14,6 @@ ADAPTIVE_RECT_ENCODING_NAMES: dict[int, str] = {
 MEDIA_STREAM_OPTIONS_HEADER_LEN = 36
 MEDIA_STREAM_OPTIONS_KEY_LEN = 46
 MEDIA_STREAM_OPTIONS_KEYS_PER_STREAM_LEN = MEDIA_STREAM_OPTIONS_KEY_LEN * 2
-
-
-def be_u16(data: bytes, off: int) -> int | None:
-    if off + 2 > len(data):
-        return None
-    return struct.unpack_from(">H", data, off)[0]
-
-
-def be_u32(data: bytes, off: int) -> int | None:
-    if off + 4 > len(data):
-        return None
-    return struct.unpack_from(">I", data, off)[0]
 
 
 def is_adaptive_encoding(enc: int | None) -> bool:

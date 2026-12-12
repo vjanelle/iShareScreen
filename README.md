@@ -87,6 +87,25 @@ select HDR in the native connect window, or run:
 make run-debug HOST=mac.local ARGS="--hdr"
 ```
 
+Windows HDR sessions request one full picture per frame by default. Set
+`ISS_TILES_PER_FRAME=4` to request the previous four-tile mode.
+
+For a bandwidth experiment, add `--video-mbps 75` or `--video-mbps 100`
+to the debug arguments. This changes the mode-7 video offer at connection
+marker 262144. The default is 60 Mbps. The Mac can ignore or reject higher
+values. Audio and Nearby mode 9 keep their original offers.
+
+Compare similar large updates at each setting. In the debug log,
+`rx_span` measures time between the first and last socket reads for a picture,
+`max_gap` is the longest gap between those reads, and `after_rx` measures the
+remaining time before frame reassembly. `payload_mbps` is the picture's
+payload rate over that interval, not a measurement of link capacity.
+
+With automatic resolution, the desktop viewer remembers the last window size,
+position, monitor and maximized state. It requests that size when connecting.
+If the monitor is missing, it opens on the primary display. An explicit
+`--advertise WxH` bypasses saved geometry.
+
 Desktop white follows the monitor's Windows SDR brightness setting, including
 when moving the viewer between monitors. `--hdr-white-nits 240` overrides it.
 This is an exposure adjustment for the remote desktop and scales HDR highlights

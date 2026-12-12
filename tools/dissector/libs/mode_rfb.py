@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-import struct
+from .binary import be_u16, be_u32
 
 
 RFB_RECT_ENCODING_NAMES: dict[int, str] = {
@@ -18,18 +18,6 @@ RFB_RECT_ENCODING_NAMES: dict[int, str] = {
     0xFFFFFF11: "RichCursor",
     0xFFFFFF21: "DesktopSize",
 }
-
-
-def be_u16(data: bytes, off: int) -> int | None:
-    if off + 2 > len(data):
-        return None
-    return struct.unpack_from(">H", data, off)[0]
-
-
-def be_u32(data: bytes, off: int) -> int | None:
-    if off + 4 > len(data):
-        return None
-    return struct.unpack_from(">I", data, off)[0]
 
 
 def parse_len_prefixed_string(data: bytes, off: int) -> tuple[str | None, int | None]:

@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import http.server
-import json
 import logging
 import os
 import socket
@@ -17,6 +16,10 @@ from urllib.parse import parse_qs
 
 from PySide6.QtCore import QObject, Signal
 
+from ..proxy.control import (
+    connect_control as _connect_control, encode_control_message,
+    take_json_lines as _take_json_lines,
+)
 from ..tui.storage import ConnectFormValues, save_last
 
 log = logging.getLogger("iss.native")
@@ -34,20 +37,6 @@ def _update_saved_password(values: ConnectFormValues) -> bool:
     except OSError:
         log.warning("Could not update the desktop credential store.")
         return False
-
-
-def _connect_control(socket_path: str) -> socket.socket:
-    if sys.platform == "win32":
-        port = int(Path(socket_path + ".port").read_text(encoding="ascii").strip())
-        return socket.create_connection(("127.0.0.1", port), timeout=1.0)
-    conn = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    try:
-        conn.settimeout(1.0)
-        conn.connect(socket_path)
-        return conn
-    except OSError:
-        conn.close()
-        raise
 
 
 def _worker_arguments(values: ConnectFormValues, socket_path: str, log_path: str,
@@ -85,23 +74,6 @@ def _worker_command(executable: str, arguments: list[str], *, frozen: bool) -> l
     if frozen:
         return [executable, "--iss-worker", *arguments]
     return [executable, "-m", "isharescreen.tui.entry", "--iss-worker", *arguments]
-
-
-def _take_json_lines(buffer: bytes) -> tuple[list[dict[str, Any]], bytes]:
-    """Parse complete newline-delimited JSON objects and retain a partial line."""
-    messages: list[dict[str, Any]] = []
-    lines = buffer.split(b"\n")
-    remainder = lines.pop()
-    for raw in lines:
-        if not raw.strip():
-            continue
-        try:
-            value = json.loads(raw.decode("utf-8"))
-        except (UnicodeDecodeError, json.JSONDecodeError):
-            continue
-        if isinstance(value, dict):
-            messages.append(value)
-    return messages, remainder
 
 
 class _ChoiceServer(http.server.ThreadingHTTPServer):
@@ -202,7 +174,7 @@ class NativeSession(QObject):
                          name="iss-native-worker").start()
 
     def send_action(self, action: dict[str, Any]) -> None:
-        line = (json.dumps(action, separators=(",", ":")) + "\n").encode("utf-8")
+        line = encode_control_message(action)
         with self._ctrl_lock:
             conn = self._ctrl
             if conn is None:

@@ -3,7 +3,7 @@ from __future__ import annotations
 import zlib
 from dataclasses import dataclass
 
-from .message_parser import be_u16, be_u32
+from .binary import be_u16, be_u32
 
 
 @dataclass
@@ -62,19 +62,7 @@ def framebuffer_update_expected_len(body: bytes) -> int | None:
             return None
         off += 12
 
-        payload_len: int | None
-        if encoding == 0x00000000:
-            payload_len = width * height * 4
-        elif encoding == 0x00000006:
-            compressed_len = be_u32(body, off)
-            payload_len = None if compressed_len is None else 4 + compressed_len
-        elif encoding in {0x0000044C, 0x0000044D, 0xFFFFFF21}:
-            payload_len = 0
-        elif encoding in {0x00000450, 0x00000451, 0x00000453, 0x00000455, 0x00000456, 0x000003F2}:
-            payload_len = _metadata_payload_len(body, off)
-        else:
-            return None
-
+        payload_len = _payload_length(body, off, encoding, width, height)
         if payload_len is None:
             return None
         if off + payload_len > len(body):
@@ -83,11 +71,19 @@ def framebuffer_update_expected_len(body: bytes) -> int | None:
     return off
 
 
-def _metadata_payload_len(body: bytes, off: int) -> int | None:
-    declared = be_u16(body, off)
-    if declared is None:
-        return None
-    return 2 + declared
+def _payload_length(body: bytes, off: int, encoding: int, width: int, height: int) -> int | None:
+    """Declared payload size including its length prefix, even for partial data."""
+    if encoding == 0:
+        return width * height * 4
+    if encoding == 6:
+        size = be_u32(body, off)
+        return None if size is None else 4 + size
+    if encoding in {0x44C, 0x44D, 0xFFFFFF21}:
+        return 0
+    if encoding in {0x450, 0x451, 0x453, 0x455, 0x456, 0x3F2}:
+        size = be_u16(body, off)
+        return None if size is None else 2 + size
+    return None
 
 
 def parse_framebuffer_rects(body: bytes) -> list[Rect]:
@@ -106,19 +102,7 @@ def parse_framebuffer_rects(body: bytes) -> list[Rect]:
         encoding = be_u32(body, off + 8) or 0
         off += 12
 
-        payload_len: int | None
-        if encoding == 0x00000000:
-            payload_len = width * height * 4
-        elif encoding == 0x00000006:
-            compressed_len = be_u32(body, off)
-            payload_len = None if compressed_len is None else 4 + compressed_len
-        elif encoding in {0x0000044C, 0x0000044D, 0xFFFFFF21}:
-            payload_len = 0
-        elif encoding in {0x00000450, 0x00000451, 0x00000453, 0x00000455, 0x00000456, 0x000003F2}:
-            payload_len = _metadata_payload_len(body, off)
-        else:
-            payload_len = None
-
+        payload_len = _payload_length(body, off, encoding, width, height)
         if payload_len is None or off + payload_len > len(body):
             payload = body[off:]
             rects.append(Rect(x=x, y=y, width=width, height=height, encoding=encoding, payload=payload))

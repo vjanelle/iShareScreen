@@ -52,7 +52,11 @@ def test_udp_receiver_survives_windows_port_unreachable(leg):
     setattr(session, "_sock_" + leg, fake)
     getattr(session, "_" + leg + "_drain_loop")()
 
-    assert getattr(session, "_" + leg + "_q").get_nowait() == packet
+    queued = getattr(session, "_" + leg + "_q").get_nowait()
+    if leg == "video":
+        received_at, queued = queued
+        assert isinstance(received_at, float)
+    assert queued == packet
     assert getattr(session, "_rx_pkts_" + leg) == 1
 
 
