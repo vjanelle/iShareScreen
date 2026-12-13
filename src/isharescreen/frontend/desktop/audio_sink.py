@@ -108,6 +108,8 @@ class AudioSink:
         # inside the lock alongside the queue mutation, so they're
         # consistent without their own atomics.
         self._feed_count = 0
+        self._silent_count = 0
+        self._last_sample = (0, 0, 0)
         self._frames_played = 0
         self._frames_silence = 0
         # Peak amplitude over the session, measured in feed() on the
@@ -139,6 +141,19 @@ class AudioSink:
                 self._sr, self._ch, self._jitter_s * 1000,
             )
 
+    def status(self) -> str:
+        """Sample progress since the last dashboard tick, without retaining PCM."""
+        fed, silent, played = self._last_sample
+        current = self._feed_count, self._silent_count, self._frames_played
+        self._last_sample = current
+        if current[2] != played:
+            return "Playing"
+        if current[0] != fed:
+            return "Output stalled"
+        if current[1] != silent:
+            return "Decoded silence"
+        return "No decoded audio"
+
     def feed(self, pcm: np.ndarray) -> None:
         """Push one decoded PCM chunk. Called from the proxy's audio
         RX thread; never blocks the render thread.
@@ -168,6 +183,7 @@ class AudioSink:
         # the underflow-fill path the callback already runs when the
         # queue is empty.
         if not pcm.any():
+            self._silent_count += 1
             return
 
         chunk_peak = float(np.abs(pcm).max())

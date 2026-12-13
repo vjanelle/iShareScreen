@@ -229,6 +229,22 @@ def _resolve_hidpi_request(
     return req_w, req_h, scale
 
 
+def _connect_with_audio(session, enabled):
+    # connect() starts the receiver threads before returning. Install the
+    # callback first so short sounds during startup also reach PortAudio.
+    sink = make_audio_sink() if enabled else None
+    if sink is not None:
+        session.set_audio_callback(sink.feed, status=sink.status)
+    try:
+        session.connect()
+    except BaseException:
+        if sink is not None:
+            session.set_audio_callback(None)
+            sink.stop()
+        raise
+    return sink
+
+
 def run(
     config: SessionConfig,
     *,
@@ -312,16 +328,7 @@ def run(
                  config.advertise.width, config.advertise.height,
                  config.advertise.hidpi_scale)
     session = Session(config)
-    session.connect()
-
-    # Audio playback. `make_audio_sink()` returns None when the OS
-    # has no usable output device or sounddevice is missing — we
-    # silently continue with video-only in that case. When the sink
-    # is up, the proxy's audio rx thread feeds it directly; the
-    # render thread never touches it.
-    audio_sink = make_audio_sink() if config.audio else None
-    if audio_sink is not None:
-        session.set_audio_callback(audio_sink.feed)
+    audio_sink = _connect_with_audio(session, config.audio)
 
     # Clipboard sync (both directions) lives in Session — every frontend
     # gets it for free.
