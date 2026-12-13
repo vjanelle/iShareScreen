@@ -16,7 +16,7 @@ def _configure_linux_desktop(app) -> None:
     app.setWindowIcon(QIcon(str(icon)) if icon and icon.is_file() else QIcon.fromTheme("isharescreen"))
 
 
-def main(argv: list[str] | None = None) -> int:
+def main(argv: list[str] | None = None, *, wisp_settings=None) -> int:
     try:
         from PySide6.QtWidgets import QApplication
         from PySide6.QtCore import QCoreApplication, QEvent, QTimer
@@ -42,7 +42,8 @@ def main(argv: list[str] | None = None) -> int:
     app.setQuitOnLastWindowClosed(True)
     app.setStyle("Fusion")
     app.setStyleSheet(_APP_STYLE)
-    controller = _NativeController(ConnectWindow(), NativeSession(verbose=verbose))
+    window = ConnectWindow(wisp_settings=wisp_settings) if wisp_settings else ConnectWindow()
+    controller = _NativeController(window, NativeSession(verbose=verbose))
     controller.connect_window.show()
 
     def show_startup_prompts() -> None:
@@ -52,7 +53,8 @@ def main(argv: list[str] | None = None) -> int:
         if not controller._shutting_down and controller.connect_window.isVisible():
             controller.connect_window.check_for_updates_on_startup()
 
-    QTimer.singleShot(0, show_startup_prompts)
+    if not wisp_settings:
+        QTimer.singleShot(0, show_startup_prompts)
     app.aboutToQuit.connect(controller.shutdown)
     # Qt's native event loop can stay in C++ indefinitely while idle. Give
     # Python regular turns to dispatch terminal signals, without raising a

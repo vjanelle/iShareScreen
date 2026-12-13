@@ -16,12 +16,14 @@ from PySide6.QtWidgets import (
     QComboBox,
     QDialog,
     QDialogButtonBox,
+    QFileDialog,
     QFormLayout,
     QFrame,
     QHBoxLayout,
     QLabel,
     QLineEdit,
     QMainWindow,
+    QMenu,
     QMessageBox,
     QPushButton,
     QSizePolicy,
@@ -111,23 +113,36 @@ class ConnectWindow(QMainWindow):
     """Connect form and saved settings; the dashboard owns live sessions."""
 
     connect_requested = Signal(object)
+    _apps_loaded = Signal(str, object, str)
     _credentials_loaded = Signal(object, int, object)
     _credential_forgotten = Signal(object, int, bool)
 
-    def __init__(self, parent: QWidget | None = None):
+    def __init__(self, parent: QWidget | None = None, *, wisp_settings=None):
         super().__init__(parent)
         self.setWindowTitle("iShareScreen")
         self.setMinimumWidth(600)
         self.resize(680, 730)
         self.setObjectName("connectWindow")
-        self._last = load_last()
+        self._last = None if wisp_settings else load_last()
+        self._wisp_settings = bool(wisp_settings)
         self._build_ui()
         self._restore_values()
         self._credential_identity: tuple[str, str] | None = None
         self._credential_generation = 0
         self._credentials_loaded.connect(self._apply_saved_password)
         self._credential_forgotten.connect(self._apply_forgotten_password)
-        self._restore_saved_password()
+        if wisp_settings:
+            host, app, notifications = wisp_settings
+            self.setWindowTitle("Wisp settings – iShareScreen")
+            self.connection.setCurrentIndex(1)
+            self.form.setRowVisible(self.connection, False)
+            self.host.setText(host)
+            self.bundle.setText(app)
+            self.notifications.setChecked(notifications)
+            self.connect_button.setText("Open new viewer")
+            self.message.setText("Changes apply to new viewers and saved shortcuts.")
+        else:
+            self._restore_saved_password()
         self.host.editingFinished.connect(self._restore_saved_password)
         self.user.editingFinished.connect(self._restore_saved_password)
         self.host.textEdited.connect(self._invalidate_identity)
@@ -256,7 +271,7 @@ class ConnectWindow(QMainWindow):
         heading = QVBoxLayout()
         title = QLabel("iShareScreen")
         title.setObjectName("title")
-        subtitle = QLabel("Connect to a Mac screen sharing session")
+        subtitle = QLabel("Remote app settings" if self._wisp_settings else "Connect to a Mac")
         subtitle.setObjectName("subtitle")
         heading.addWidget(title)
         heading.addWidget(subtitle)
@@ -290,7 +305,33 @@ class ConnectWindow(QMainWindow):
         form.setHorizontalSpacing(24)
         form.setVerticalSpacing(14)
         form.setLabelAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        self.connection = QComboBox()
+        self.connection.addItems(["Apple Screen Sharing", "Wisp remote app"])
+        self.bundle = QLineEdit()
+        self.bundle.setPlaceholderText("Mac bundle ID, e.g. com.apple.MobileSMS")
+        self.pick_app = QPushButton("Choose app…")
+        self.pick_app.clicked.connect(self._list_apps)
+        self._apps_loaded.connect(self._show_apps)
+        self.app_menu = QMenu(self)
+        self.app_menu.triggered.connect(lambda action: self.bundle.setText(action.data()))
+        self.host.textChanged.connect(self.app_menu.hide)
+        self.app_row = QHBoxLayout()
+        self.app_row.addWidget(self.bundle, 1)
+        self.app_row.addWidget(self.pick_app)
+        self.shortcut = QPushButton("Save Windows shortcut…")
+        self.shortcut.clicked.connect(self._save_shortcut)
+        form.addRow("Connection", self.connection)
         form.addRow("Host", self.host)
+        form.addRow("Application", self.app_row)
+        form.addRow("", self.shortcut)
+        self.notifications = QCheckBox("New message alerts from Mac Shortcuts")
+        self.notifications.setToolTip("Receive generic alerts from the connected Mac on UDP 7880.")
+        form.addRow("", self.notifications)
+        form.setRowVisible(self.notifications, False)
+        self.bundle.textChanged.connect(self._show_alert_option)
+        form.setRowVisible(self.app_row, False)
+        form.setRowVisible(self.shortcut, False)
+        self.form = form
         form.addRow("User", self.user)
         form.addRow("Password", self.password)
         form.addRow("", self.save_password)
@@ -332,6 +373,7 @@ class ConnectWindow(QMainWindow):
 
         self.message = QLabel("Your password is used for this session. Saving is controlled by the checkbox.")
         self.message.setObjectName("formMessage")
+        self.message.setTextFormat(Qt.TextFormat.PlainText)
         self.message.setWordWrap(True)
         outer.addWidget(self.message)
 
@@ -356,6 +398,91 @@ class ConnectWindow(QMainWindow):
         self.connect_button.clicked.connect(self._on_connect)
         self.password.returnPressed.connect(self._on_connect)
         outer.addWidget(self.connect_button)
+        self.connection.currentIndexChanged.connect(self._change_mode)
+        self.bundle.returnPressed.connect(self._on_connect)
+
+    def _list_apps(self):
+        from ..proxy.wisp.session import Stop, list_apps
+
+        host = self.host.text().strip()
+        if not host:
+            self.message.setText("Enter a Mac host to choose an app.")
+            self.host.setFocus()
+            return
+        self.pick_app.setEnabled(False)
+        self.pick_app.setText("Loading…")
+        self.connect_button.setEnabled(False)
+
+        def fetch():
+            try:
+                apps = list_apps(host)
+                error = ""
+            except (Stop, OSError, ValueError) as exc:
+                apps, error = [], str(exc)
+            try:
+                self._apps_loaded.emit(host, apps, error)
+            except RuntimeError:
+                pass  # The launcher closed during discovery.
+
+        threading.Thread(target=fetch, daemon=True, name="wisp-apps").start()
+
+    def _show_apps(self, host, apps, error):
+        self.pick_app.setText("Choose app…")
+        self.pick_app.setEnabled(True)
+        self.connect_button.setEnabled(True)
+        if self.connection.currentIndex() != 1 or self.host.text().strip() != host:
+            return
+        if not apps:
+            self.message.setText(error or "Wisp listed no apps. Open one on the Mac or enter a bundle ID.")
+            return
+        self.message.setText("Choose an app or enter its bundle ID.")
+        self.app_menu.clear()
+        for bundle, name in apps:
+            label = name.replace("&", "&&")
+            action = self.app_menu.addAction(f"{label}    {bundle}" if name != bundle else bundle)
+            action.setData(bundle)
+        self.app_menu.popup(self.bundle.mapToGlobal(self.bundle.rect().bottomLeft()))
+
+    def _show_alert_option(self):
+        visible = (self.connection.currentIndex() == 1 and sys.platform == "win32"
+                   and self.bundle.text().strip() == "com.apple.MobileSMS")
+        self.form.setRowVisible(self.notifications, visible)
+        if not visible:
+            self.notifications.setChecked(False)
+
+    def _change_mode(self, index):
+        remote = index == 1
+        self._invalidate_credential_read()
+        self.form.setRowVisible(self.app_row, remote)
+        self.form.setRowVisible(self.shortcut, remote and sys.platform == "win32")
+        self._show_alert_option()
+        for row in range(5, self.form.rowCount()):
+            self.form.setRowVisible(row, not remote)
+        for widget in (self.audio, self.curtain, self.hdr):
+            widget.setVisible(not remote)
+        self.message.setText("Use a Mac running Wisp on your Tailscale network." if remote else
+                             "Your password is used for this session. Saving is controlled by the checkbox.")
+        if not self.isMaximized():
+            self.form.activate()
+            self.resize(self.width(), 540 if remote else 780)
+        if not remote:
+            self._credential_identity = None
+            self._restore_saved_password()
+
+    def _save_shortcut(self):
+        from .native_session import save_wisp_shortcut
+        from PySide6.QtCore import QStandardPaths
+        import subprocess
+        desktop = QStandardPaths.writableLocation(QStandardPaths.StandardLocation.DesktopLocation)
+        path, _ = QFileDialog.getSaveFileName(self, "Save Wisp shortcut",
+                                              str(Path(desktop) / "Wisp.lnk"), "Shortcut (*.lnk)")
+        if path:
+            try:
+                save_wisp_shortcut(path, self.host.text().strip(), self.bundle.text().strip(),
+                                   notifications=self.notifications.isChecked())
+                self.message.setText("Shortcut saved.")
+            except (ValueError, OSError, subprocess.SubprocessError) as exc:
+                self.show_error(str(exc))
 
     def _populate_decoders(self) -> None:
         self.decoder.addItem("Auto · best available", "auto")
@@ -392,6 +519,8 @@ class ConnectWindow(QMainWindow):
         self.hdr.setChecked(last.hdr)
 
     def _restore_saved_password(self) -> None:
+        if self.connection.currentIndex() == 1:
+            return
         identity = (self.host.text().strip(), self.user.text().strip())
         if identity == self._credential_identity:
             return
@@ -471,7 +600,17 @@ class ConnectWindow(QMainWindow):
             combo.setCurrentIndex(index)
 
     def _on_connect(self) -> None:
+        if not self.pick_app.isEnabled() and self.connection.currentIndex() == 1:
+            return
         host = self.host.text().strip()
+        if self.connection.currentIndex() == 1:
+            from .native_session import launch_wisp
+            try:
+                launch_wisp(host, self.bundle.text().strip(), notifications=self.notifications.isChecked())
+                self.message.setText("Started the Wisp viewer.")
+            except (ValueError, OSError) as exc:
+                self.show_error(str(exc))
+            return
         user = self.user.text().strip()
         password = self.password.text()
         if not host or not user or not password:

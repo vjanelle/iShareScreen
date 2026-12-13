@@ -6,6 +6,19 @@ import sys
 from pathlib import Path
 
 
+def wisp_arguments(argv: list[str]) -> list[str] | None:
+    """Accept an explicit subcommand or --app, including make run-debug's prefix."""
+    for i, arg in enumerate(argv):
+        if arg in ("-v", "--verbose", "-q", "--quiet"):
+            continue
+        if arg == "wisp":
+            return argv[:i] + argv[i + 1:]
+        break
+    if any(arg == "--app" or arg.startswith("--app=") for arg in argv):
+        return argv
+    return None
+
+
 def session_command() -> list[str]:
     if getattr(sys, "frozen", False):
         return [sys.executable]

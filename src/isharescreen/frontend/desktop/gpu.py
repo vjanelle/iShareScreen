@@ -728,7 +728,7 @@ class Renderer:
 
     def draw(
         self, target_view: wgpu.GPUTextureView,
-        target_w: int, target_h: int,
+        target_w: int, target_h: int, *, viewport=None,
     ) -> None:
         """Render one frame into `target_view`, an attachment of size
         `target_w × target_h` surface pixels.
@@ -759,9 +759,10 @@ class Renderer:
                      dtype=np.float32).tobytes(),
         )
         vw, vh = video_extent(target_w, target_h, cw, ch)
-        viewport = (0.0, 0.0, float(vw), float(vh))
-        sclx = vw / cw if cw > 0 else 1.0
-        scly = vh / ch if ch > 0 else 1.0
+        if viewport is None:
+            viewport = (0.0, 0.0, float(vw), float(vh))
+        sclx = viewport[2] / cw if cw > 0 else 1.0
+        scly = viewport[3] / ch if ch > 0 else 1.0
         encoder = self._device.create_command_encoder()
         rpass = encoder.begin_render_pass(color_attachments=[{
             "view": target_view,
@@ -805,8 +806,8 @@ class Renderer:
             d = min(sclx, scly) * self._cursor_scale
             # cx,cy are full-canvas texels; the presented crop starts at (rx,ry),
             # so shift into crop-local space before scaling to the window.
-            px = (cx - rx) * sclx
-            py = (cy - ry) * scly
+            px = viewport[0] + (cx - rx) * sclx
+            py = viewport[1] + (cy - ry) * scly
             sw = self._cur_w * d
             sh = self._cur_h * d
             sx = px - self._cur_hx * d
