@@ -77,6 +77,26 @@ def _worker_command(executable: str, arguments: list[str], *, frozen: bool) -> l
     return [executable, "-m", "isharescreen.tui.entry", "--iss-worker", *arguments]
 
 
+def wisp_command(host: str, app: str, *, frozen: bool, notifications=False) -> list[str]:
+    from ..proxy.wisp.protocol import launch_args
+    return _worker_command(sys.executable, launch_args(host, app, notifications=notifications), frozen=frozen)
+
+
+def launch_wisp(host: str, app: str, *, notifications=False) -> None:
+    # A standalone viewer handles its own reconnect UI. No Apple dashboard,
+    # credential pipe, keyring update or session-choice server.
+    subprocess.Popen(wisp_command(host, app, frozen=bool(getattr(sys, "frozen", False)),
+                                  notifications=notifications),
+                     stdin=subprocess.DEVNULL)
+
+
+def save_wisp_shortcut(path: str, host: str, app: str, *, notifications=False) -> None:
+    if sys.platform != "win32":
+        raise ValueError("Use the Windows viewer to save shortcuts.")
+    from ..frontend.desktop.windows_taskbar import save_shortcut
+    save_shortcut(path, host, app, notifications)
+
+
 class _ChoiceServer(http.server.ThreadingHTTPServer):
     daemon_threads = True
     allow_reuse_address = True

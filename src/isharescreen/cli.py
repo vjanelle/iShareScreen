@@ -36,7 +36,8 @@ from typing import Optional
 # worker, the GPU renderer) print a thread traceback to stderr before the
 # process dies, instead of a bare STATUS_ACCESS_VIOLATION (0xC0000005) exit
 # code. Best-effort for pure-native faults; lets WER catch the dump regardless.
-faulthandler.enable()
+if sys.stderr is not None:  # PyInstaller windowed shortcuts have no console.
+    faulthandler.enable()
 
 from . import __version__
 from .proxy.protocol.negotiation import AdvertiseDims
@@ -78,6 +79,7 @@ def _make_parser() -> argparse.ArgumentParser:
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=(
             "Examples:\n"
+            "  iss wisp --host mac --app com.example.App  # Wisp remote window\n"
             "  iss                                       # interactive prompt\n"
             "  iss --host mac.lan -u user                # asks for password\n"
             "  echo \"$PW\" | iss --host mac.lan -u user --password-stdin\n"
@@ -596,6 +598,37 @@ def _run_frontend(config: SessionConfig, args: argparse.Namespace) -> int:
 # ── entry point ──────────────────────────────────────────────────────
 
 def main(argv: Optional[list[str]] = None) -> int:
+    argv = sys.argv[1:] if argv is None else argv
+    from .runtime import wisp_arguments
+    wisp_args = wisp_arguments(argv)
+    if wisp_args is not None:
+        from .proxy.wisp.protocol import validate_app
+        parser = argparse.ArgumentParser(prog="iss wisp", description="Open a Wisp window over Tailscale")
+        parser.add_argument("--host", required=True, help="Mac MagicDNS name or Tailscale IP")
+        parser.add_argument("--app", required=True, help="Mac application bundle ID")
+        parser.add_argument("--settings", action="store_true",
+                            help="Open remote app settings without connecting")
+        parser.add_argument("--notifications", action="store_true",
+                            help="Enable generic Messages alerts from Mac Shortcuts on Windows")
+        parser.add_argument("-v", "--verbose", action="store_true", help="DEBUG-level logging")
+        parser.add_argument("-q", "--quiet", action="store_true", help="Only warnings and errors")
+        parser.add_argument("--log-file")
+        args = parser.parse_args(wisp_args)
+        try:
+            validate_app(args.app)
+        except ValueError as exc:
+            parser.error(str(exc))
+        if sys.stderr is not None or args.log_file:
+            _setup_logging(args)
+        if args.notifications and (args.app != "com.apple.MobileSMS" or sys.platform != "win32"):
+            parser.error("--notifications requires Messages on the Windows viewer")
+        if args.settings:
+            from .gui.native_entry import main as native_main
+            return native_main([sys.argv[0]], wisp_settings=(args.host, args.app, args.notifications))
+        from .frontend.desktop.wisp import run
+        if args.notifications:
+            return run(args.host, args.app, notifications=True)
+        return run(args.host, args.app)
     args = _make_parser().parse_args(argv)
     _setup_logging(args)
     if args.list_decoders:

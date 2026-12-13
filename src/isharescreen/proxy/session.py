@@ -626,6 +626,7 @@ class Session:
 
         # Audio sink. Set by consumer; called whenever a PCM chunk decodes.
         self._audio_callback: Optional[Callable[[np.ndarray], None]] = None
+        self._audio_status: Optional[Callable[[], str]] = None
 
         # Per-tile H.264 access-unit tap (AVC only). When set, each tile's
         # reassembled Annex-B access unit is handed to the callback as
@@ -736,11 +737,26 @@ class Session:
         return fired
 
     def set_audio_callback(
-        self, cb: Optional[Callable[[np.ndarray], None]],
+        self, cb: Optional[Callable[[np.ndarray], None]], *,
+        status: Optional[Callable[[], str]] = None,
     ) -> None:
         """Install a callback invoked from the audio RX thread with each
         decoded PCM chunk: `(N, 2) float32` at 48 kHz. Pass None to remove."""
         self._audio_callback = cb
+        self._audio_status = status
+
+    def _playback_status(self, audio_pps: float) -> str:
+        if not self._config.audio:
+            return "Disabled"
+        if self._audio_user_mute:
+            return "Muted"
+        if self._aac is None:
+            return "No decoder"
+        if self._audio_callback is None:
+            return "No output device"
+        sample = self._audio_status
+        state = sample() if sample else "Enabled"
+        return state if audio_pps else "No audio packets"
 
     def set_video_au_callback(
         self, cb: Optional[Callable[[int, int, bytes], None]],
@@ -4167,6 +4183,7 @@ class Session:
             self._control.publish_snapshot({
                 **network,
                 "decoder": decoder_name,
+                "audio_status": self._playback_status(rx["audio_pps"]),
                 "tiles": [
                     {"frames": g, "fps": r, "loss_s": l}
                     for g, r, l in zip(good, rates, loss_delta)

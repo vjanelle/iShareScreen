@@ -252,6 +252,11 @@ def _save_form(values: dict) -> None:
 
 def _launch(values: dict) -> None:
     global _PROC, _LAST, _LAUNCH_N
+    if values.get("mode") == "wisp":
+        from ..proxy.wisp.protocol import launch_args
+        args = launch_args(values.get("host", "").strip(), values.get("app", "").strip())
+        subprocess.Popen(session_command() + args, stdin=subprocess.DEVNULL)
+        return
     host = values.get("host", "").strip()
     user = values.get("user", "").strip()
     password = _prepare_credentials(values)
@@ -392,11 +397,20 @@ _FORM = """<!doctype html><html><head><title>iShareScreen — Connect</title>__H
 </style></head><body>
  <form class="card" method="post" action="/connect" onsubmit="return event.submitter && event.submitter.getAttribute('formaction') === '/forget' ? true : prepVideo()">
   <h1>iShareScreen</h1><p class="sub">Connect to a Mac</p>
+  <label>Connection</label>
+  <select name="mode" onchange="setRemote(this.value === 'wisp')">
+   <option value="apple">Apple Screen Sharing</option><option value="wisp">Wisp remote app</option>
+  </select>
   <label>Host</label><input type="text" name="host" placeholder="Mac hostname or IP" value="__HOST__" autofocus>
+  <p role="status">__NOTICE__</p>
+  <div id="remote" hidden><label>Mac bundle ID</label>
+   <input type="text" name="app" placeholder="com.apple.MobileSMS">
+   <p>Opens a native window using installed Tailscale.</p>
+  </div>
+  <fieldset id="apple" style="border:0;padding:0;margin:0">
   <label>User</label><input type="text" name="user" placeholder="macOS account" value="__USER__">
   <label>Password</label><input type="password" name="password" placeholder="Enter password, or leave blank to use keyring">
   __KEYRING_CONTROLS__
-  <p role="status">__NOTICE__</p>
   <label>Frontend</label>
   <select name="frontend"><option value="browser" __BROWSER_SEL__>browser (H.264)</option><option value="desktop" __DESKTOP_SEL__>desktop (native window, H.264 / HEVC)</option></select>
   <label>Resolution</label>
@@ -430,6 +444,7 @@ _FORM = """<!doctype html><html><head><title>iShareScreen — Connect</title>__H
   </select>
   <div class="row"><input type="checkbox" name="audio" id="audio" checked><label for="audio" style="margin:0">Audio</label></div>
   <div class="row"><input type="checkbox" name="curtain" id="curtain" checked><label for="curtain" style="margin:0">Curtain (private virtual display)</label></div>
+  </fieldset>
   <button type="submit">Connect</button>
  </form>
  <script>
@@ -437,7 +452,13 @@ _FORM = """<!doctype html><html><head><title>iShareScreen — Connect</title>__H
  // popup-block) — but the URL doesn't exist yet, so point it at a local
  // "Connecting…" page that polls for the real URL and redirects itself. Only
  // for the browser frontend; the desktop frontend has no video page.
- function prepVideo(){ try{ var f=document.querySelector('[name=frontend]');
+ function setRemote(on){
+   const apple=document.getElementById('apple');
+   apple.disabled=apple.hidden=on;
+   document.getElementById('remote').hidden=!on;
+ }
+ function prepVideo(){ if(document.getElementById('apple').disabled) return true;
+   try{ var f=document.querySelector('[name=frontend]');
    if(f&&f.value==='browser') window.open('/video-wait','_blank'); }catch(e){} return true; }
  </script></body></html>"""
 
@@ -775,6 +796,13 @@ class _Handler(http.server.BaseHTTPRequestHandler):
             return
         if self.path != "/connect":
             self._html(b"not found", 404)
+            return
+        if values.get("mode") == "wisp":
+            try:
+                _launch(values)
+                self._html(_form_page("Started the Wisp viewer."))
+            except (OSError, ValueError) as exc:
+                self._html(_form_page(str(exc)))
             return
         global _VIDEO_URL
         _VIDEO_URL = None   # clear the prior session's URL so the waiting tab waits for THIS one

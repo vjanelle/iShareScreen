@@ -58,6 +58,24 @@ def _configure_surface(context, device, *, hdr: bool) -> str:
     return surface_format
 
 
+def _viewer_adapter():
+    # GPU diagnostics: ISS_GPU_BACKEND pins the wgpu backend (Vulkan / D3D12 /
+    # Metal / OpenGL) via wgpu's WGPU_BACKEND_TYPE, and ISS_GPU_FALLBACK=1
+    # forces the software fallback adapter (WARP on Windows). The selected
+    # adapter is logged below so the active GPU + backend is visible when
+    # triaging render problems on a given machine.
+    _gpu_backend = os.environ.get("ISS_GPU_BACKEND", "").strip()
+    if not _gpu_backend and sys.platform == "win32":
+        _gpu_backend = "D3D12"
+    if _gpu_backend:
+        os.environ["WGPU_BACKEND_TYPE"] = _gpu_backend
+    _gpu_fallback = os.environ.get("ISS_GPU_FALLBACK", "0") == "1"
+    return wgpu.gpu.request_adapter_sync(
+        power_preference="high-performance",
+        force_fallback_adapter=_gpu_fallback,
+    )
+
+
 def _create_viewer_window(*, title, size):
     # RenderCanvas creates the GLFW window hidden and then shows it. Prevent
     # both creation and showing from activating it over another application.
@@ -229,6 +247,22 @@ def _resolve_hidpi_request(
     return req_w, req_h, scale
 
 
+def _connect_with_audio(session, enabled):
+    # connect() starts the receiver threads before returning. Install the
+    # callback first so short sounds during startup also reach PortAudio.
+    sink = make_audio_sink() if enabled else None
+    if sink is not None:
+        session.set_audio_callback(sink.feed, status=sink.status)
+    try:
+        session.connect()
+    except BaseException:
+        if sink is not None:
+            session.set_audio_callback(None)
+            sink.stop()
+        raise
+    return sink
+
+
 def run(
     config: SessionConfig,
     *,
@@ -312,16 +346,7 @@ def run(
                  config.advertise.width, config.advertise.height,
                  config.advertise.hidpi_scale)
     session = Session(config)
-    session.connect()
-
-    # Audio playback. `make_audio_sink()` returns None when the OS
-    # has no usable output device or sounddevice is missing — we
-    # silently continue with video-only in that case. When the sink
-    # is up, the proxy's audio rx thread feeds it directly; the
-    # render thread never touches it.
-    audio_sink = make_audio_sink() if config.audio else None
-    if audio_sink is not None:
-        session.set_audio_callback(audio_sink.feed)
+    audio_sink = _connect_with_audio(session, config.audio)
 
     # Clipboard sync (both directions) lives in Session — every frontend
     # gets it for free.
@@ -452,21 +477,8 @@ def run(
     # rather than pinning the image to the top-left corner. Matches
     # Apple's native viewer.
 
-    # GPU diagnostics: ISS_GPU_BACKEND pins the wgpu backend (Vulkan / D3D12 /
-    # Metal / OpenGL) via wgpu's WGPU_BACKEND_TYPE, and ISS_GPU_FALLBACK=1
-    # forces the software fallback adapter (WARP on Windows). The selected
-    # adapter is logged below so the active GPU + backend is visible when
-    # triaging render problems on a given machine.
-    _gpu_backend = os.environ.get("ISS_GPU_BACKEND", "").strip()
-    if not _gpu_backend and sys.platform == "win32":
-        _gpu_backend = "D3D12"
-    if _gpu_backend:
-        os.environ["WGPU_BACKEND_TYPE"] = _gpu_backend
+    adapter = _viewer_adapter()
     _gpu_fallback = os.environ.get("ISS_GPU_FALLBACK", "0") == "1"
-    adapter = wgpu.gpu.request_adapter_sync(
-        power_preference="high-performance",
-        force_fallback_adapter=_gpu_fallback,
-    )
     hdr_unorm16 = config.hdr and HDR_UNORM_FEATURE in adapter.features
     features = [HDR_UNORM_FEATURE] if hdr_unorm16 else []
     device = adapter.request_device_sync(required_features=features)

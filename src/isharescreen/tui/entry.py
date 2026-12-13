@@ -44,7 +44,7 @@ def _restore_worker_stdio() -> None:
 
 
 def main() -> int:
-    from isharescreen.runtime import configure_environment
+    from isharescreen.runtime import configure_environment, wisp_arguments
     configure_environment()
     argv = sys.argv[1:]
     if "--iss-worker" in argv:
@@ -59,7 +59,7 @@ def main() -> int:
     # A connection / session on the command line (`--host …`), or the
     # script/help flags, run the cli directly with no GUI — this is also how
     # the GUI form launches the actual session under the hood.
-    if "--host" in argv or any(a in _CLI_ROUTING_FLAGS for a in argv):
+    if wisp_arguments(argv) is not None or "--host" in argv or any(a in _CLI_ROUTING_FLAGS for a in argv):
         from isharescreen.cli import main as cli_main
         return cli_main()
     if "--browser-ui" in argv:

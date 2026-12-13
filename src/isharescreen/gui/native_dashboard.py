@@ -76,7 +76,7 @@ class DashboardWindow(QMainWindow):
         grid = QGridLayout()
         grid.setHorizontalSpacing(12)
         grid.setVerticalSpacing(12)
-        self._add_card(grid, 0, 0, "Stream", ["canvas", "tiles", "decoder", "uptime"])
+        self._add_card(grid, 0, 0, "Stream", ["canvas", "tiles", "decoder", "audio_status", "uptime"])
         self._add_card(grid, 0, 1, "Network", ["video_rx", "audio_rx", "rtcp_rx", "uplink"])
         self._add_card(grid, 1, 0, "Loss and health", ["loss", "unmapped", "last_publish", "ssrc"])
         self._add_card(grid, 1, 1, "Queues and decode", ["video_queue", "control_queue", "decode_queue", "decode_latency"])
@@ -137,6 +137,7 @@ class DashboardWindow(QMainWindow):
             "decoder": "Decoder",
             "uptime": "Uptime",
             "video_rx": "Video receive",
+            "audio_status": "Audio playback",
             "audio_rx": "Audio receive",
             "rtcp_rx": "RTCP receive",
             "uplink": "Control uplink",
@@ -196,6 +197,7 @@ class DashboardWindow(QMainWindow):
         udp = data.get("udp_q") or {}
         tiles = data.get("tiles") or []
         self._set("decoder", data.get("decoder"))
+        self._set("audio_status", data.get("audio_status"))
         self._set("uptime", _uptime(data.get("uptime_s")))
         self._set("video_rx", f"{rx.get('video_pps', 0)} pps · {rx.get('video_mbps', 0)} Mbps")
         self._set("audio_rx", f"{rx.get('audio_pps', 0)} pps · {rx.get('audio_kbps', 0)} kbps")

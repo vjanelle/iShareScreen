@@ -5,7 +5,90 @@ Performance** mode (HEVC RExt 4:4:4 over UDP/SRTP). Renders the host
 Mac's screen in a native wgpu window with hardware decode where
 available.
 
-## Setup
+## Wisp remote apps on Windows
+
+To open one Mac window, install and sign in to Tailscale on both machines.
+Run Wisp v2 on the awake, unlocked Mac with Screen Recording and
+Accessibility permissions. Limit Allowed Viewers to your login and tailnet
+access to the intended PC on TCP 7878 and UDP 7879. Keep these ports private.
+This mode requires no Apple Screen Sharing setup or Apple credentials on Windows.
+
+Choose **Wisp remote app** in the native launcher and enter the Mac's
+MagicDNS name or Tailscale IP. Click **Choose app…** to list apps reported
+by Wisp, select one, then connect. Discovery requires an available Wisp
+connection. You can also enter a bundle ID directly, including for an
+app that isn't running. The Windows launcher can save a shortcut.
+For example, if Wisp lists Messages as
+`com.apple.MobileSMS`, run
+
+```powershell
+iss wisp --host macbook --app com.apple.MobileSMS
+make run-debug ARGS="--host macbook-pro --app com.apple.MobileSMS"
+```
+
+Right-click the running viewer's Windows taskbar icon and choose **Settings**
+to edit the host, bundle ID and Messages alerts. Choose **Save Windows shortcut**
+to reuse those settings or **Open new viewer** to connect with them. The current
+session stays open and unchanged. Shortcuts saved from a development build
+use that Python environment.
+
+On Windows the title bar shows the app name and the icon supplied by Wisp.
+The title bar and menus follow the Mac toolbar color. The Mac toolbar stays
+visible. When Wisp supplies button positions, the red, yellow and green buttons
+close the viewer, minimize it and toggle maximize, respectively.
+
+The Windows menu bar mirrors the selected Mac app through Wisp Accessibility.
+These commands act on the Mac, including **Close Window** and **Quit**.
+Menu contents refresh asynchronously. Reopen a menu to see recent changes.
+If only **Wisp** appears, choose **Refresh Mac menus** and check Accessibility
+on the Mac. Additional windows and dialogs may require interaction on the Mac.
+
+If several windows match, choose one. An explicit launch can reopen the app.
+If the Mac replaces a window during a desktop session change, ISS looks
+for the app again using its bundle ID. Automatic retries only open existing
+windows. Press F5 when the title offers a retry to allow reopening the app.
+Closing the viewer leaves the Mac window open.
+
+The viewer uses software H.264 or HEVC decoding and GPU rendering. Keyboard
+input assumes matching US layouts and maps Ctrl to Command. Clipboard sync
+and audio are disabled. Selecting a bundle ID does not restrict
+the viewer's access on the host. The app shares the signed-in Mac session
+and may remain visible on its physical display.
+
+### Optional Messages alerts
+
+Wisp v2 has no message arrival event. Use a Mac Shortcuts automation to send
+a generic signal to the connected Windows viewer. This requires a Mac with
+the [Message automation trigger](https://support.apple.com/guide/shortcuts-mac/add-automations-apdfbdbd7123/mac).
+
+1. In the Windows launcher select **Wisp remote app**, enter
+   `com.apple.MobileSMS`, and check **New message alerts from Mac Shortcuts**
+   before connecting or saving a shortcut. For the CLI use
+   `iss wisp --host macbook --app com.apple.MobileSMS --notifications`.
+2. Get the Windows Tailscale IP with `tailscale ip -4`. For an IPv6 session
+   use the local address in the viewer's “Messages alerts listening” log.
+   Allow UDP 7880 from the Mac to that Windows address in your tailnet rules
+   and Windows firewall. Keep this port private.
+3. On the Mac, create a shortcut with a **Run Shell Script** action.
+   Replace `WINDOWS_TAILSCALE_IP` below with the address from step 2.
+   Leave shortcut input out of the script. If needed, review Apple's
+   [Shortcuts scripting settings](https://support.apple.com/guide/shortcuts-mac/advanced-shortcuts-settings-apdfeb05586f/mac).
+
+   ```sh
+   printf 'ISS1 %s\n' "$(/usr/bin/uuidgen)" | /usr/bin/nc -u -w 1 WINDOWS_TAILSCALE_IP 7880
+   ```
+
+4. Run the shortcut once with the viewer connected to test it. Then add a
+   **Message** automation, select your desired senders or filters, and set it
+   to run the shortcut immediately. Click the Windows alert to focus Messages.
+
+Each run sends a random identifier only. The viewer accepts packets from the
+connected Mac, ignores duplicate IDs and groups bursts within two seconds.
+Alerts follow the automation's filters, independently of the Mac's notification
+settings. UDP delivery is best effort. Windows can suppress banners. Alerts
+are discarded while locked or disconnected, with no catch-up on reconnect.
+
+## Apple Screen Sharing setup
 
 ### On the host Mac (the target you want to view)
 
