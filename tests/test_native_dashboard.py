@@ -50,6 +50,21 @@ def dashboard(qt_application):
         qt_application.sendPostedEvents(None, QEvent.Type.DeferredDelete)
 
 
+def test_diagnostic_values_fit_at_default_and_minimum_size(dashboard, qt_application):
+    from isharescreen.gui.native_entry import _APP_STYLE
+
+    dashboard.setStyleSheet(_APP_STYLE)
+    dashboard.show()
+    dashboard._on_hello({"canvas": {"w": 3440, "h": 1368, "tiles": 1}, "decoder": "mf-d3d11"})
+    dashboard._on_snapshot({"audio_status": "Decoded silence", "decoder": "mf-d3d11"})
+    assert "1 tile ·" in dashboard.header_label.text()
+    for width, height in ((1020, 760), (760, 600)):
+        dashboard.resize(width, height)
+        qt_application.processEvents()
+        for value in dashboard._metrics.values():
+            assert value.contentsRect().height() >= value.fontMetrics().height(), value.text()
+
+
 def test_session_log_follows_only_at_bottom(dashboard, qt_application):
     window = dashboard
     window.show()

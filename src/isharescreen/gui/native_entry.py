@@ -155,8 +155,8 @@ QLabel#formMessage { color: #9aa6b7; }
 QLabel#formError { color: #ff8585; }
 QLabel#sessionHeader { color: #aab6c6; background: #1c222b; border: 1px solid #2a3340; border-radius: 8px; padding: 10px 12px; }
 QLabel#statusPill { background: #202b3b; color: #a9c6ff; border-radius: 10px; padding: 6px 12px; font-weight: 650; }
-QLabel#metricName { color: #9aa6b7; padding: 3px 0; }
-QLabel#metricValue { color: #edf1f7; font-weight: 600; padding: 3px 0; }
+QLabel#metricName { color: #9aa6b7; }
+QLabel#metricValue { color: #edf1f7; font-weight: 600; }
 QLabel#tileSummary { color: #bac5d3; }
 QGroupBox { border: 1px solid #2d3541; border-radius: 9px; margin-top: 12px; padding: 14px 12px 10px; font-weight: 650; color: #d9e1eb; }
 QGroupBox::title { subcontrol-origin: margin; left: 12px; padding: 0 5px; }

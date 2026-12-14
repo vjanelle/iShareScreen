@@ -42,7 +42,7 @@ class DashboardWindow(QMainWindow):
         self._choice_dialogs: list[QMessageBox] = []
         self.setWindowTitle("iShareScreen · Session")
         self.resize(1020, 760)
-        self.setMinimumSize(760, 600)
+        self.setMinimumWidth(760)
         self._metrics: dict[str, QLabel] = {}
         self._build_ui()
         self._connect_signals()
@@ -118,6 +118,8 @@ class DashboardWindow(QMainWindow):
                   title: str, keys: list[str]) -> None:
         box = QGroupBox(title)
         layout = QGridLayout(box)
+        layout.setContentsMargins(10, 6, 10, 6)
+        layout.setVerticalSpacing(5)
         for index, key in enumerate(keys):
             label = QLabel(self._label_for(key))
             label.setObjectName("metricName")
@@ -125,7 +127,8 @@ class DashboardWindow(QMainWindow):
             value.setObjectName("metricValue")
             value.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
             layout.addWidget(label, index, 0)
-            layout.addWidget(value, index, 1, Qt.AlignmentFlag.AlignRight)
+            value.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+            layout.addWidget(value, index, 1)
             self._metrics[key] = value
         grid.addWidget(box, row, col)
 
@@ -186,8 +189,9 @@ class DashboardWindow(QMainWindow):
         self._metrics["decoder"].setText(str(data.get("decoder") or "—"))
         if data.get("host"):
             self.host_label.setText(str(data["host"]))
+        tile_unit = "tile" if count == 1 else "tiles"
         self.header_label.setText(
-            f"{data.get('host', self.values.host)} · {size} · {count or 0} tiles · "
+            f"{data.get('host', self.values.host)} · {size} · {count or 0} {tile_unit} · "
             f"{data.get('decoder', 'decoder pending')}"
         )
 
