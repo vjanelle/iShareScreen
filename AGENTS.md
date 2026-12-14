@@ -16,6 +16,10 @@ The Python package lives in `src/isharescreen/`. `proxy/` implements the screen-
 
 Follow the surrounding Python code: four-space indentation, `snake_case` for modules, functions, and variables, and `PascalCase` for classes. Keep platform-specific behavior isolated and document non-obvious protocol or media decisions. No repository-wide formatter or linter is configured in `pyproject.toml`.
 
+## Don't Repeat Yourself (DRY)
+
+Check existing implementations before adding a backend or fixing a bug. Reuse or extract common logic. Keep hardware calls and error detection backend-specific. Share frame publication, reference tracking, and recovery rules across decoders. Verify them with parametrized pytest tests.
+
 ## Testing Guidelines
 
 Tests use pytest and are discovered under `tests/`. Name files `test_*.py` and test functions `test_*`; place shared fixtures in `conftest.py` where appropriate. Run `make test` before submitting changes, or target a module with `uv run --no-sync python -m pytest tests/test_runtime.py`. Add focused regression tests for behavior changes. The project does not declare a coverage threshold; tests should avoid requiring a remote Mac or network when practical.
