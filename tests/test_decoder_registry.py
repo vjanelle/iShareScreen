@@ -29,7 +29,7 @@ def test_candidates_platform_filtered_and_sorted(monkeypatch):
     monkeypatch.setattr(R.sys, "platform", "win32")
     names = [s.name for s in R.candidates("hevc")]
     assert "vt-hevc444" not in names                    # darwin-only filtered
-    assert names == ["libav-hevc444", "qsv-hevc444", "libav-hevc444-sw"]  # hw prio 60>50, then sw
+    assert names == ["mf-hevc444", "libav-hevc444", "qsv-hevc444", "libav-hevc444-sw"]
 
     monkeypatch.setattr(R.sys, "platform", "darwin")
     names = [s.name for s in R.candidates("hevc")]

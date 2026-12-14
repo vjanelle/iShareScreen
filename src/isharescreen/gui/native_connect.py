@@ -80,6 +80,7 @@ _SCALES = [("100%", "1.0"), ("150%", "1.5"), ("200%", "2.0"),
 _DECODER_LABELS = {
     "libav-hevc420": "HEVC 4:2:0 · GPU with CPU fallback",
     "vt-hevc444": "HEVC · VideoToolbox",
+    "mf-hevc444": "HEVC · Windows Media Foundation",
     "libav-hevc444": "HEVC · Generic GPU decoder",
     "qsv-hevc444": "HEVC · Intel Quick Sync",
     "libav-hevc444-sw": "HEVC · Software decoder",

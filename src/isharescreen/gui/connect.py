@@ -524,7 +524,7 @@ _DASH = """<!doctype html><html><head><title>iShareScreen — Diagnostics</title
      <span>Canvas</span><b id="s_canvas">—</b></div>
    <div class="kv" data-tip="Number of independently-encoded tiles (usually 4). Loss in one tile only corrupts its region, not the whole frame — a single stuck/gray tile is recoverable with Force IDR.">
      <span>Tiles</span><b id="s_tiles">—</b></div>
-   <div class="kv" data-tip="Active decoder + hardware path. videotoolbox (Mac) / d3d11va / qsv / nvdec = GPU, low latency. 'software' = CPU decode: higher latency + CPU, lower fps — usually means the codec (e.g. HEVC 4:4:4) has no HW decoder on this machine; try --codec avc. 'n/a' on browser sessions (the browser decodes via WebCodecs).">
+   <div class="kv" data-tip="Active decoder + hardware path. videotoolbox (Mac) / mf-d3d11 / d3d11va / qsv = GPU, low latency. 'software' = CPU decode: higher latency + CPU, lower fps — usually means the codec (e.g. HEVC 4:4:4) has no HW decoder on this machine; try --codec avc. 'n/a' on browser sessions (the browser decodes via WebCodecs).">
      <span>Decoder</span><b id="s_dec">—</b></div></div>
   <div class="card"><h3 title="Inbound and outbound packet activity.">Network in</h3>
    <div class="kv" data-tip="Inbound video packet rate / bitrate. Drops to near zero on a static screen — that is NORMAL, not a stall. Sustained 0 while the screen is actively changing = a real stall: try Force IDR, then Reconnect.">
@@ -621,7 +621,8 @@ _DASH = """<!doctype html><html><head><title>iShareScreen — Diagnostics</title
 _DECODER_LABELS = {
     "libav-hevc420":    "HEVC 4:2:0 — GPU with CPU fallback",
     "vt-hevc444":       "HEVC — VideoToolbox (Mac GPU)",
-    "libav-hevc444":    "HEVC — Generic GPU (d3d11va / vaapi / cuda)",
+    "mf-hevc444":       "HEVC — Windows Media Foundation",
+    "libav-hevc444":    "HEVC — Generic GPU (D3D / VAAPI / CUDA)",
     "qsv-hevc444":      "HEVC — Intel Quick Sync",
     "libav-hevc444-sw": "HEVC — Software (CPU)",
     "libav-avc420":     "H.264",

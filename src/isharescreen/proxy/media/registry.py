@@ -73,6 +73,14 @@ def _vt_available() -> bool:
 # registry can call every spec uniformly even though VT/QSV decoders don't
 # take `prefer_hwaccel`.
 
+def _build_mf(num_tiles, *, enable_quality_gate=True, on_frame_published=None, **_):
+    from .mfdecode import MFHevcDecoder, available
+    if not available():
+        raise RuntimeError("HEVC Video Extensions unavailable")
+    return MFHevcDecoder(num_tiles, enable_quality_gate=enable_quality_gate,
+                         on_frame_published=on_frame_published)
+
+
 def _build_vt(num_tiles, *, enable_quality_gate=True, on_frame_published=None, **_):
     from .vtdecode import VTHevcDecoder
     return VTHevcDecoder(num_tiles=num_tiles, enable_quality_gate=enable_quality_gate,
@@ -106,21 +114,11 @@ def _build_avc(num_tiles, *, enable_quality_gate=True, on_frame_published=None,
 
 
 # ── the registry ─────────────────────────────────────────────────────────
-# Connection ladder (best-first). The cross-codec auto path (cli.py) offers
-# HEVC whenever any HEVC 4:4:4 HW decoder is available here, else H.264; within
-# a codec, build_best() picks by (hardware-before-software, priority):
-#   100  vt-hevc444        macOS native VideoToolbox HW.
-#    60  libav-hevc444     generic libav HW hwaccel — discrete GPUs: NVIDIA cuda,
-#                          AMD/Intel vaapi (Linux) / d3d11va RExt (Windows).
-#                          Preferred over QSV: discrete > integrated. On Windows
-#                          its 4:4:4 probe currently FAILS (PyAV's FFmpeg 8.1.1
-#                          lacks the HEVC RExt DXVA GUID patch, submitted to
-#                          ffmpeg-devel 2024-11, unmerged) → availability gating
-#                          skips it and QSV is used instead. Promotes itself once
-#                          a future PyAV/FFmpeg ships those GUIDs.
-#    50  qsv-hevc444       Intel Quick Sync (integrated). Lower than generic HW
-#                          (weaker than discrete), but the ONLY working HEVC
-#                          4:4:4 HW path on Windows today (see above).
+# HEVC 4:4:4 priorities within the automatic codec ladder:
+#   100  vt-hevc444        macOS VideoToolbox
+#    90  mf-hevc444        Windows HEVC Video Extensions
+#    60  libav-hevc444     generic libav hardware acceleration
+#    50  qsv-hevc444       Intel Quick Sync
 #    50  libav-avc420      H.264 4:2:0 — libav + platform hwaccel, SW floor
 #                          (covers NVIDIA/AMD/Intel; HW by default, opt back to
 #                          SW via ISS_AVC_HWACCEL=0). The H.264 rung of the
@@ -131,6 +129,9 @@ _REGISTRY: list[DecoderSpec] = [
     DecoderSpec("vt-hevc444", "hevc", "444", ("darwin",), "hardware", 100,
                 available=lambda: _vt_available(), build=_build_vt,
                 note="direct VideoToolbox (VTDecompressionSession, no libav RPS layer)"),
+    DecoderSpec("mf-hevc444", "hevc", "444", ("win32",), "hardware", 90,
+                available=lambda: _hevc444_method() == "mf", build=_build_mf,
+                note="Windows Media Foundation (HEVC Video Extensions + D3D11)"),
     DecoderSpec("libav-hevc444", "hevc", "444", ("*",), "hardware", 60,
                 available=lambda: _hevc444_method() == "libav", build=_build_libav_hevc,
                 note="libav generic hwaccel — d3d11va RExt / vaapi / cuda / vulkan (depends on FFmpeg build)"),
@@ -153,6 +154,8 @@ _REGISTRY: list[DecoderSpec] = [
 _ALIASES = {
     "vt": "vt-hevc444",
     "videotoolbox": "vt-hevc444",
+    "mf": "mf-hevc444",
+    "mediafoundation": "mf-hevc444",
     "qsv": "qsv-hevc444",
     # "libav" is codec-specific (HEVC vs AVC) → resolved in normalize_override
 }

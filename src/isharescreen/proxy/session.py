@@ -1270,7 +1270,7 @@ class Session:
             _override = registry.normalize_override(_decoder_choice, "avc")
         else:
             # HEVC 4:4:4: the registry prefers native VideoToolbox on macOS and
-            # the generic libav d3d11va-RExt / Intel QSV paths on Windows/Linux.
+            # Media Foundation on Windows, with libav and Intel QSV fallbacks.
             # ISS_FORCE_SW_HEVC=1 pins the libav software path.
             _pf = prefer_hwaccel
             _override = (registry.normalize_override("libav", "hevc") if not prefer_hwaccel

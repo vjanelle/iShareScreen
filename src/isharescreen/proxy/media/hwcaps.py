@@ -23,10 +23,8 @@ _HEVC420_SAMPLE = files(__package__).joinpath("samples/hevc420-idr.hevc").read_b
 # Shared preference order for HEVC probing and decoder creation.
 _PROBE_HWACCELS: dict[str, tuple[str, ...]] = {
     "darwin": ("videotoolbox",),
-    # NVDEC handles HEVC 4:4:4 on NVIDIA GPUs and avoids the D3D11VA
-    # range-extension path. Prefer it where available; FFmpeg may fall
-    # through to the other Windows backends when CUDA is unavailable.
-    "win32": ("cuda", "d3d11va", "d3d12va"),
+    # Keep CUDA out of Windows probing and fallback decoder creation.
+    "win32": ("d3d11va", "d3d12va"),
     "*": ("vaapi", "cuda", "vulkan"),
 }
 
@@ -97,8 +95,17 @@ def _qsv_hevc444() -> bool:
         return False
 
 
+def _mf_hevc444() -> bool:
+    try:
+        from . import mfdecode
+        return mfdecode.available()
+    except Exception as exc:
+        log.info("Media Foundation HEVC unavailable: %s", exc)
+        return False
+
+
 def hevc444_decode_method() -> "str | None":
-    """How HEVC 4:4:4 can be hardware-decoded here: ``"qsv"`` (Intel Quick
+    """Preferred HEVC 4:4:4 backend: "mf" (Media Foundation), "qsv" (Intel Quick
     Sync), ``"libav"`` (generic libav hwaccel / native VideoToolbox), or
     ``None`` (no HW 4:4:4 → AVC fallback). Cached for the process lifetime."""
     if "method" in _method_cache:
@@ -110,6 +117,8 @@ def hevc444_decode_method() -> "str | None":
     method = ""
     if sys.platform == "darwin":
         method = "libav"          # native VideoToolbox path (vtdecode.py)
+    elif sys.platform == "win32" and _mf_hevc444():
+        method = "mf"
     else:
         hwaccels = hevc_hwaccels()
         if any(_probe_one(h) for h in hwaccels):

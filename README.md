@@ -161,7 +161,14 @@ logging for sessions started there. To connect immediately with saved credential
 pass `HOST=mac.local` on the command line. To connect to the last saved host, pass
 `HOST=` explicitly. Pass additional options for a direct session with `ARGS`.
 
-Windows HDR uses HEVC 10-bit 4:4:4 decoding (including NVIDIA NVDEC), preserves
+On Windows, Auto prefers **Windows Media Foundation** for HEVC 4:4:4.
+Install Microsoft's HEVC Video Extensions and run `iss --list-decoders` to
+check for `mf-hevc444`. The live decoder reports `mf-d3d11`. Use
+`--decoder mf` to request it explicitly. If the extension or GPU cannot
+decode the sample, Auto continues through the other available decoders.
+Windows HEVC probing and playback skip CUDA/NVDEC.
+
+Windows HDR uses HEVC 10-bit 4:4:4 decoding, preserves
 the stream's color metadata, and presents linear scRGB through a D3D12 FP16
 surface. Enable HDR for the viewer's monitor in Windows display settings and
 select HDR in the native connect window, or run:
