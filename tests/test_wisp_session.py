@@ -1,12 +1,52 @@
+from unittest.mock import Mock, call
+
 import pytest
 
 from isharescreen.proxy.wisp.session import Selection, Stop
 from isharescreen.proxy.wisp.protocol import string, pack, message
 
 
-def entries(*ids):
+@pytest.mark.parametrize("reply", [False, True])
+def test_messages_sizes_display_before_window_and_coalesces_changes(reply):
+    from isharescreen.proxy.wisp.session import MESSAGES, Session, messages_screen
+
+    client = Session("mac", MESSAGES, messages_screen(960, 680, 1))
+    assert client.screen == (960, 705, 1)
+    client.selection = Selection(MESSAGES, False)
+    client.selection.stream = 7
+    client.resize_id = 0
+    client.view = (client.epoch, "", object(), ())
+    tcp = Mock()
+
+    def resize(w, h, now):
+        client.submit(client.epoch, 14, pack("HH", w, h))
+        client.send_commands(tcp, now)
+
+    resize(960, 680, 0)
+    resize(1200, 800, 1)
+    resize(1150, 750, 1.1)
+    resize(1000, 700, 1.2)
+    expected = [
+        call(message(14, pack("HHHI", 7, 960, 705, 1))),
+        call(message(13, pack("HHB", 1200, 825, 1))),
+    ]
+    assert tcp.sendall.call_args_list == expected
+    for now in (4, 7):
+        if reply:
+            now = now / 2
+            client.control(tcp, 100, pack("5H", 7, 960, 680, 1920, 1360) +
+                           string("") + pack("BI", 255, 1), now)
+        client.send_commands(tcp, now)
+    client.send_commands(tcp, 10)
+    assert tcp.sendall.call_args_list == expected + [
+        call(message(13, pack("HHB", 1000, 725, 1))),
+        call(message(14, pack("HHHI", 7, 1000, 725, 2))),
+    ]
+
+
+def entries(*ids, app="a.b"):
     return pack("H", len(ids)) + b"".join(
-        pack("I", i) + string("a.b") + string("A") + string("Test") + pack("HHB", 800, 600, 0)
+        pack("I", i) + string(app) + string("A") + string("Test") + pack("HHB", 800, 600, 0)
         for i in ids)
 
 
@@ -48,7 +88,17 @@ def test_refusal_version_and_occupancy(kind, payload, probe):
             handshake(viewer, probe)
 
 
-def test_loopback(monkeypatch, wisp_frame, caplog):
+@pytest.mark.parametrize("stream", [0, 7])
+def test_virtual_display_failure_requires_manual_retry(stream):
+    s = Selection("com.apple.MobileSMS", True)
+    s.requested = 9
+    s.stream = stream
+    with pytest.raises(Stop, match="virtual display"):
+        s.closed(pack("HBI", stream, 240, 9))
+
+
+@pytest.mark.parametrize("app,features", [("a.b", 0), ("com.apple.MobileSMS", 0x10000000)])
+def test_loopback(monkeypatch, wisp_frame, caplog, app, features):
     import socket
     import time
     from isharescreen.proxy.wisp import session
@@ -63,7 +113,9 @@ def test_loopback(monkeypatch, wisp_frame, caplog):
         udp.settimeout(3)
         monkeypatch.setattr(session, "TCP_PORT", listener.getsockname()[1])
         monkeypatch.setattr(session, "UDP_PORT", udp.getsockname()[1])
-        client = session.Session("127.0.0.1", "a.b", (800, 600, 2))
+        client = session.Session("127.0.0.1", app, (1600, 1000, 2))
+        if features:
+            client.screen = (800, 625, 2)
         client.thread.start()
         probe, _ = listener.accept()
         with probe:
@@ -90,16 +142,16 @@ def test_loopback(monkeypatch, wisp_frame, caplog):
 
         with tcp, tcp.makefile("rb") as source:
             try:
-                assert read_until(20)[:6] == bytes.fromhex("0002 00000000")
-                tcp.sendall(bytes.fromhex("000e6e 0002 00000000 00000003 0001 41"))
-                assert read_until(13) == pack("HHB", 800, 600, 2)
+                assert read_until(20)[:6] == pack("HI", 2, features)
+                tcp.sendall(message(110, pack("HII", 2, features, 3) + string("A")))
+                assert read_until(13) == pack("HHB", 1600, 1000, 2)
                 datagram, addr = udp.recvfrom(100)
                 assert datagram == pack("BI", 1, 3)
                 udp.sendto(pack("BI", 5, 3), addr)
                 read_until(11)
-                tcp.sendall(message(102, entries(9)))
+                tcp.sendall(message(102, entries(9, app=app)))
                 assert read_until(21) == pack("I", 9)
-                tcp.sendall(message(111, pack("HI", 7, 9) + string("a.b") + string("A")))
+                tcp.sendall(message(111, pack("HI", 7, 9) + string(app) + string("A")))
                 assert read_until(7) == pack("H", 7)
                 udp.sendto(pack("BHIHH", 3, 7, 1, 0, 1) + frame, addr)
                 wait_for(lambda: client.view[2] is not None)

@@ -1,3 +1,4 @@
+import sys
 from unittest.mock import Mock
 
 import numpy as np
@@ -7,6 +8,45 @@ from isharescreen.frontend.desktop.wisp_chrome import Decoration, toolbar_color,
 from isharescreen.proxy.media.tiles import TileFrame
 from isharescreen.proxy.wisp.protocol import Parser, message, string
 from isharescreen.proxy.wisp.session import Session
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="native Windows menu")
+def test_move_to_smaller_monitor(monkeypatch):
+    from isharescreen.frontend.desktop import windows_menu as menus
+
+    menu = menus.NativeMenu(1, Session("mac", "a.b", (1920, 1080, 1)))
+    rect = menus.wt.RECT(-1240, 150, 360, 1150)
+
+    def bounds(hwnd, out):
+        menus.c.memmove(out, menus.c.byref(rect), menus.c.sizeof(rect))
+        return True
+
+    place = Mock()
+    monkeypatch.setattr(menus, "_bounds", bounds)
+    monkeypatch.setattr(menus, "_place", place)
+    menu.fit_to_monitor((-1920, 0, 1920, 1040))
+    place.assert_not_called()
+    menu.fit_to_monitor((-1280, 0, 1280, 680))
+    place.assert_called_once_with(1, None, -1280, 0, 1280, 680, 0x14)
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="native Windows menu")
+def test_menu_remeasures_once_after_dpi_change(monkeypatch):
+    from isharescreen.frontend.desktop import windows_menu as menus
+
+    for name in ("_create", "_popup", "_append", "_set", "_destroy", "_redraw", "_default"):
+        monkeypatch.setattr(menus, name, Mock(return_value=1))
+    theme = Mock()
+    color = (30, 30, 30)
+    theme.return_value.color = color
+    theme.return_value.label.return_value = 1
+    monkeypatch.setattr(menus, "Theme", theme)
+    menu = menus.NativeMenu(1, Session("mac", "a.b", (1920, 1080, 1)))
+    menu.sync(1, True, color)
+    menu._dispatch(1, menus.WM_DPICHANGED, 0, 0)
+    menu.sync(1, True, color)
+    menu.sync(1, True, color)
+    assert theme.call_count == 2
 
 
 def test_toolbar_sample_and_badge():

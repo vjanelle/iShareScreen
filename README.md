@@ -13,6 +13,20 @@ Accessibility permissions. Limit Allowed Viewers to your login and tailnet
 access to the intended PC on TCP 7878 and UDP 7879. Keep these ports private.
 This mode requires no Apple Screen Sharing setup or Apple credentials on Windows.
 
+For Messages, enable **Wisp → Settings → Sharing → Windows → Put shared
+windows on virtual displays** on the Mac. Quit and reopen Wisp after changing
+this setting or if display creation failed. Wisp can keep using the physical
+display for the rest of that sharing session after a failure. Check **Troubleshooting
+→ Reveal Logs in Finder** and look in `wisp.log` for the most recent
+`moved … onto virtual display`, `virtual display unavailable`, or Accessibility
+failure. Window titles in these logs may contain private information.
+
+The [updated Wisp host](https://github.com/vjanelle/wisp/commit/c3c504b371b571b9d4ff8d2dc49976ac170cf9e2) keeps Messages
+at the lower-right of one virtual display and reports placement failures
+to this viewer. With an unmodified Wisp host, the viewer requests a
+window-sized display instead. Resizing can briefly pause video while Wisp
+moves the app. Stock Wisp v2 does not report physical display fallback.
+
 Choose **Wisp remote app** in the native launcher and enter the Mac's
 MagicDNS name or Tailscale IP. Click **Choose app…** to list apps reported
 by Wisp, select one, then connect. Discovery requires an available Wisp

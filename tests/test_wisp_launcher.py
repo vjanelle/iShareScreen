@@ -48,14 +48,17 @@ def test_native_mode(qt_application, monkeypatch):
     monkeypatch.setattr(native_session, "launch_wisp",
                         lambda *args, notifications: calls.append((args, notifications)))
     window = native_connect.ConnectWindow()
-    window.connection.setCurrentIndex(1)
+    window.show()
+    assert window.screen_sharing.isChecked()
+    assert window.user.isVisible() and window.password.isVisible()
+    window.remote_app.click()
     window.host.setText("mac")
     window.bundle.setText("a.b")
     assert window.password.isHidden()
     window._on_connect()
     assert calls == [(("mac", "a.b"), False)]
-    window.connection.setCurrentIndex(0)
-    assert not window.password.isHidden()
+    window.screen_sharing.click()
+    assert window.user.isVisible() and window.password.isVisible()
     window.close()
 
 

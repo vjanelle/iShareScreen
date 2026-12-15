@@ -19,9 +19,14 @@ def message(kind, payload=b""):
     return pack("HB", len(payload) + 1, kind) + payload
 
 
-def hello(name="iShareScreen"):
+# Private Wisp v2 extension negotiated with vjanelle/wisp (c3c504b).
+PINNED_MESSAGES = 1 << 28
+DISPLAY_UNAVAILABLE = 240
+
+
+def hello(name="iShareScreen", *, features=0):
     # No clipboard or automatic following.
-    return message(20, pack("HI", 2, 0) + string(name))
+    return message(20, pack("HI", 2, features) + string(name))
 
 
 def validate_app(app):

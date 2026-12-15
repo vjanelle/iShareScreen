@@ -144,6 +144,7 @@ QPushButton {
   border-radius: 7px; padding: 9px 15px; font-weight: 600;
 }
 QPushButton:hover { background: #303948; border-color: #56657a; }
+QPushButton:checked { background: #193864; border-color: #528ff5; color: white; }
 QPushButton:disabled { color: #778292; background: #20242a; }
 QPushButton#connectButton { background: #2768e8; border-color: #2768e8; color: white; }
 QPushButton#connectButton:hover { background: #3978f3; }

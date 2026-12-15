@@ -45,6 +45,9 @@ def test_settings_form(qt_application, monkeypatch):
         assert window.notifications.isChecked()
         window.bundle.setText("a.b")
         assert not window.notifications.isChecked()
+        window.screen_sharing.click()
+        assert not window.user.isHidden() and not window.password.isHidden()
+        assert window.connect_button.text() == "Connect"
     finally:
         window.close()
 

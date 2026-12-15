@@ -33,7 +33,7 @@ def test_app_picker(qt_application, monkeypatch):
     monkeypatch.setattr(session, "list_apps", lambda host: [("com.apple.MobileSMS", "Messages")])
     window = native_connect.ConnectWindow()
     try:
-        window.connection.setCurrentIndex(1)
+        window.remote_app.click()
         window.host.setText("mac")
         monkeypatch.setattr(window.app_menu, "popup", lambda pos: None)
         window.pick_app.click()

@@ -9,11 +9,20 @@ import time
 from contextlib import ExitStack, closing
 
 from .menus import MenuBar, menu_press, menu_request
-from .protocol import Parser, Reader, hello, message, pack, string, validate_app, windows
+from .protocol import (DISPLAY_UNAVAILABLE, PINNED_MESSAGES, Parser, Reader, hello,
+                       message, pack, string, validate_app, windows)
 
 log = logging.getLogger(__name__)
 TCP_PORT, UDP_PORT = 7878, 7879
 RETRIES = (1, 2, 4, 8, 16)
+MESSAGES = "com.apple.MobileSMS"
+
+
+def messages_screen(width, height, scale):
+    # Match Wisp's VirtualDisplay.normalized limits and menu bar allowance.
+    # The Mac positions popovers relative to this display, then crops the
+    # stream to the app. Spare space at the right/bottom clips the picker.
+    return min(4096, max(640, width)), min(4096, max(400, height + 25)), scale
 
 
 class Stop(Exception):
@@ -68,6 +77,8 @@ class Selection:
     def closed(self, data):
         stream, reason, wid = Reader(data).read("HBI")
         if (stream and stream == self.stream) or (not stream and wid == self.requested):
+            if reason == DISPLAY_UNAVAILABLE:
+                raise Stop("Messages needs a virtual display. Check Wisp Sharing and Accessibility.")
             if reason == 3:
                 raise Stop("No free Wisp streams")
             if self.stream:
@@ -101,9 +112,9 @@ def receive(sock, parser):
     return parser.feed(data)
 
 
-def handshake(sock, probe=False):
+def handshake(sock, probe=False, *, features=0):
     parser = Parser()
-    sock.sendall(message(23, pack("H", 2)) if probe else hello())
+    sock.sendall(message(23, pack("H", 2)) if probe else hello(features=features))
     end = time.monotonic() + 5
     while time.monotonic() < end:
         batch = receive(sock, parser)
@@ -121,11 +132,11 @@ def handshake(sock, probe=False):
             if flags & 2:
                 raise Busy("Another viewer is connected")
             return
-        _, token = r.read("II")
+        supported, token = r.read("II")
         r.text()
         if not token:
             raise Stop("Invalid Wisp session")
-        return token, parser, batch[1:]
+        return token, parser, batch[1:], supported & features
     raise TimeoutError("Wisp handshake timed out")
 
 
@@ -139,7 +150,7 @@ def available_peer(host):
 def list_apps(host):
     """Return unique stable app keys without opening a stream or sharing titles."""
     with connect(available_peer(host)) as tcp:
-        _, parser, batch = handshake(tcp)
+        _, parser, batch, _ = handshake(tcp)
         tcp.sendall(message(11))
         deadline = time.monotonic() + 5
         while True:
@@ -175,6 +186,8 @@ class Session:
         self.notification_error = None
         self.alert = None
         self.host, self.app, self.screen = host, app, screen
+        self.monitor_screen = screen
+        self.pinned_messages = False
         self.stop = threading.Event()
         self.retry = threading.Event()
         self.commands = queue.Queue(512)
@@ -187,6 +200,7 @@ class Session:
 
     def clear(self, status, choices=()):
         self.epoch += 1
+        self.pending_screen = self.screen_deadline = None
         self.menus = MenuBar()
         self.key_target = None
         self.key_check_at = None
@@ -251,7 +265,9 @@ class Session:
             launch = True
 
     def serve(self, tcp):
-        token, parser, batch = handshake(tcp)
+        features = PINNED_MESSAGES if self.app == MESSAGES else 0
+        token, parser, batch, negotiated = handshake(tcp, features=features)
+        self.pinned_messages = bool(negotiated & PINNED_MESSAGES)
         address = tcp.getpeername()
         with ExitStack() as stack:
             udp = stack.enter_context(closing(socket.socket(tcp.family, socket.SOCK_DGRAM)))
@@ -268,7 +284,8 @@ class Session:
                     log.warning("Messages alerts unavailable: %s", exc)
             udp.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4 << 20)
             udp.connect((address[0], UDP_PORT))
-            tcp.sendall(message(13, pack("HHB", *self.screen)))
+            screen = self.monitor_screen if self.pinned_messages else self.screen
+            tcp.sendall(message(13, pack("HHB", *screen)))
             self.clear("Finding window")
             self.locked = False
             self.receiver = self.decoder = None
@@ -413,6 +430,27 @@ class Session:
                     if int.from_bytes(data[-4:], "big") != self.resize_id:
                         return
                 self.geometry = geometry
+                if self.screen_deadline is not None:
+                    # The host publishes windowInfo after moving the app.
+                    self.screen_deadline = now
+
+    def resize_messages(self, tcp, now):
+        if self.screen_deadline is not None and now < self.screen_deadline:
+            return
+        if self.pending_screen != self.screen:
+            self.screen = self.pending_screen
+            tcp.sendall(message(13, pack("HHB", *self.screen)))
+            # Only one display transition at a time. Hosts using a physical
+            # display don't send a new windowInfo for viewerScreen.
+            self.screen_deadline = now + 3
+            return
+        self.pending_screen = self.screen_deadline = None
+        # Wisp clamps to the actual usable area below the macOS menu bar.
+        self.resize_window(tcp, pack("HH", *self.screen[:2]))
+
+    def resize_window(self, tcp, size):
+        self.resize_id = (self.resize_id + 1) & 0xffffffff
+        tcp.sendall(message(14, pack("H", self.selection.stream) + size + pack("I", self.resize_id)))
 
     def send_commands(self, tcp, now):
         s = self.selection
@@ -433,8 +471,11 @@ class Session:
                         tcp.sendall(menu_press(self.app, s.stream, data))
                     continue
                 if kind == 14:
-                    self.resize_id = (self.resize_id + 1) & 0xffffffff
-                    data += pack("I", self.resize_id)
+                    if self.app == MESSAGES and not self.pinned_messages:
+                        self.pending_screen = messages_screen(*Reader(data).read("HH"), self.screen[2])
+                    else:
+                        self.resize_window(tcp, data)
+                    continue
                 prefix = pack("H", s.stream)
                 tcp.sendall(message(kind, prefix + data))
                 if 1 <= kind <= 6:
@@ -456,3 +497,5 @@ class Session:
                     self.releases[data[0]] = message(4, prefix + data[:1] + b"\x01" + data[1:])
                 elif kind == 4:
                     self.releases.pop(data[0], None)
+        if self.pending_screen is not None:
+            self.resize_messages(tcp, now)

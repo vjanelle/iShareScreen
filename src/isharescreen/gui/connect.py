@@ -392,23 +392,29 @@ _FORM = """<!doctype html><html><head><title>iShareScreen — Connect</title>__H
  label { display:block; margin:0 0 6px; color:#c7c9cf; font-size:13px; }
  input[type=text],input[type=password],select { width:100%; margin:0 0 14px; padding:10px 12px; font-size:15px; color:#e8e8ea; background:#2b2d31; border:1px solid #3a3d42; border-radius:9px; outline:none; }
  input:focus,select:focus { border-color:#4f8cff; }
+ .modes { display:flex; gap:8px; margin-bottom:14px; }
+ .modes label { flex:1; margin:0; position:relative; cursor:pointer; }
+ .modes input { position:absolute; opacity:0; }
+ .modes span { display:block; text-align:center; border:1px solid #454954; background:#2b2d31; border-radius:9px; padding:10px 0; font-weight:600; }
+ .modes input:checked + span { background:#193864; color:white; border-color:#528ff5; }
+ .modes input:focus-visible + span { outline:2px solid white; }
  .row { display:flex; gap:10px; align-items:center; margin:2px 0 12px; } .row input { width:auto; margin:0; }
  button { width:100%; margin-top:8px; padding:12px; font-size:15px; font-weight:600; color:#fff; background:#4f8cff; border:0; border-radius:9px; cursor:pointer; } button:hover { background:#5f97ff; }
 </style></head><body>
  <form class="card" method="post" action="/connect" onsubmit="return event.submitter && event.submitter.getAttribute('formaction') === '/forget' ? true : prepVideo()">
   <h1>iShareScreen</h1><p class="sub">Connect to a Mac</p>
-  <label>Connection</label>
-  <select name="mode" onchange="setRemote(this.value === 'wisp')">
-   <option value="apple">Apple Screen Sharing</option><option value="wisp">Wisp remote app</option>
-  </select>
+  <div class="modes" role="radiogroup" aria-label="Connection">
+   <label><input type="radio" name="mode" value="apple" checked onchange="setRemote(false)"><span>Screen Sharing</span></label>
+   <label><input type="radio" name="mode" value="wisp" onchange="setRemote(true)"><span>Wisp Remote App</span></label>
+  </div>
   <label>Host</label><input type="text" name="host" placeholder="Mac hostname or IP" value="__HOST__" autofocus>
   <p role="status">__NOTICE__</p>
   <div id="remote" hidden><label>Mac bundle ID</label>
    <input type="text" name="app" placeholder="com.apple.MobileSMS">
-   <p>Opens a native window using installed Tailscale.</p>
+   <p>Wisp uses Tailscale. No Mac username or password is needed.</p>
   </div>
   <fieldset id="apple" style="border:0;padding:0;margin:0">
-  <label>User</label><input type="text" name="user" placeholder="macOS account" value="__USER__">
+  <label>Username</label><input type="text" name="user" placeholder="macOS account" value="__USER__">
   <label>Password</label><input type="password" name="password" placeholder="Enter password, or leave blank to use keyring">
   __KEYRING_CONTROLS__
   <label>Frontend</label>

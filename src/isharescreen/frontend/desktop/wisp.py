@@ -8,14 +8,26 @@ import glfw
 
 from ...proxy.wisp.input import Controls, point, rectangle
 from ...proxy.wisp.protocol import pack
-from ...proxy.wisp.session import Session
+from ...proxy.wisp.session import MESSAGES, Session, messages_screen
 from .app import _configure_surface, _create_viewer_window, _viewer_adapter
 from .gpu import Renderer
+from .window_state import WindowState
 from .wisp_chrome import Decoration, toolbar_color, window_icon
 
 
 def logical_size(width, height, scale):
     return tuple(max(1, min(65535, round(n / scale))) for n in (width, height))
+
+
+def viewer_screen():
+    # Reserve room for resizing on any attached monitor. Wisp replaces its
+    # virtual display if we change viewerScreen during the session.
+    areas = []
+    for monitor in glfw.get_monitors() or [glfw.get_primary_monitor()]:
+        _, _, width, height = glfw.get_monitor_workarea(monitor)
+        scale = glfw.get_monitor_content_scale(monitor)[0] or 1
+        areas.append((*logical_size(width, height, scale), max(1, round(scale))))
+    return tuple(map(max, zip(*areas)))
 
 
 def run(host, app, *, notifications=False):
@@ -27,25 +39,29 @@ def run(host, app, *, notifications=False):
             logging.getLogger(__name__).warning("Could not add taskbar Settings: %s", exc)
     window = _create_viewer_window(title="Wisp", size=(960, 700))
     try:
-        monitor = glfw.get_primary_monitor()
-        _, _, width, height = glfw.get_monitor_workarea(monitor)
-        scale = glfw.get_monitor_content_scale(monitor)[0] or 1
-        screen = (*logical_size(width, height, scale), max(1, round(scale)))
-        session = Session(host, app, screen, notifications=notifications)
+        session = Session(host, app, viewer_screen(), notifications=notifications)
         device = _viewer_adapter().request_device_sync()
         context = window.get_context("wgpu")
         fmt = _configure_surface(context, device, hdr=False)
-        session.thread.start()
-        try:
-            menu = nullcontext()
-            if sys.platform == "win32":
-                from .windows_menu import NativeMenu
-                menu = NativeMenu(glfw.get_win32_window(window._window), session)
-            with menu as bar:
+        menu = nullcontext()
+        if sys.platform == "win32":
+            from .windows_menu import NativeMenu
+            menu = NativeMenu(glfw.get_win32_window(window._window), session)
+        with menu as bar:
+            if app == MESSAGES:
+                # Attach the Windows menu first so opening it doesn't trigger
+                # an immediate second virtual display on the Mac.
+                if bar:
+                    bar.sync(session.epoch, False)
+                scale = glfw.get_window_content_scale(window._window)[0] or 1
+                initial = logical_size(*glfw.get_framebuffer_size(window._window), scale)
+                session.screen = messages_screen(*initial, max(1, round(scale)))
+            session.thread.start()
+            try:
                 show(window, session, device, context, fmt, bar)
-        finally:
-            session.stop.set()
-            session.thread.join(timeout=1)
+            finally:
+                session.stop.set()
+                session.thread.join(timeout=1)
     finally:
         window.close()
     return 0
@@ -53,6 +69,7 @@ def run(host, app, *, notifications=False):
 
 def show(window, session, device, context, fmt, bar=None):
     win = window._window
+    placement = None
     epoch = tile = renderer = layout = size = None
     dialog = qt = None
     resize_at = None
@@ -219,6 +236,12 @@ def show(window, session, device, context, fmt, bar=None):
                 fresh = True
         if bar:
             bar.sync(epoch, frame is not None, color)
+            previous = placement
+            placement = WindowState.capture(win, previous)
+            if placement and not placement.maximized and (
+                not previous or previous.area != placement.area
+            ):
+                bar.fit_to_monitor(placement.area)
         fb = glfw.get_framebuffer_size(win)
         if min(fb) <= 0:
             size = None
@@ -227,7 +250,7 @@ def show(window, session, device, context, fmt, bar=None):
         resized = size != (fb, scale)
         if resized:
             size = fb, scale
-            resize_at = time.monotonic() + .2
+            resize_at = time.monotonic() + (.6 if session.app == MESSAGES else .2)
         if tile and resize_at and time.monotonic() >= resize_at:
             send(14, pack("HH", *logical_size(*fb, scale)))
             resize_at = None

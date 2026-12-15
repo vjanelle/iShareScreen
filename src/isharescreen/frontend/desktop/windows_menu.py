@@ -28,6 +28,9 @@ _append = _api(user, "AppendMenuW", wt.BOOL, wt.HMENU, wt.UINT, UINT_PTR, wt.LPC
 _set = _api(user, "SetMenu", wt.BOOL, wt.HWND, wt.HMENU)
 _destroy = _api(user, "DestroyMenu", wt.BOOL, wt.HMENU)
 _redraw = _api(user, "DrawMenuBar", wt.BOOL, wt.HWND)
+_bounds = _api(user, "GetWindowRect", wt.BOOL, wt.HWND, c.POINTER(wt.RECT))
+_place = _api(user, "SetWindowPos", wt.BOOL, wt.HWND, wt.HWND, c.c_int, c.c_int,
+              c.c_int, c.c_int, wt.UINT)
 _end = _api(user, "EndMenu", wt.BOOL)
 _timer = _api(user, "SetTimer", UINT_PTR, wt.HWND, UINT_PTR, wt.UINT, c.c_void_p)
 _kill = _api(user, "KillTimer", wt.BOOL, wt.HWND, UINT_PTR)
@@ -36,6 +39,7 @@ _remove = _api(common, "RemoveWindowSubclass", wt.BOOL, wt.HWND, PROC, UINT_PTR)
 _default = _api(common, "DefSubclassProc", LRESULT, wt.HWND, wt.UINT, wt.WPARAM, wt.LPARAM)
 
 WM_COMMAND, WM_INITMENUPOPUP = 0x111, 0x117
+WM_DPICHANGED = 0x02E0
 WM_ENTERMENULOOP, WM_EXITMENULOOP, WM_TIMER = 0x211, 0x212, 0x113
 GRAY, CHECKED, POPUP, SEPARATOR = 1, 8, 16, 0x800
 REFRESH = 1
@@ -81,6 +85,7 @@ class NativeMenu:
         self.popups = {}
         self.timer = 0
         self.theme = None
+        self.dpi_changed = False
         self.alerts = Alerts(hwnd) if session.notifications else None
         self.last_alert = None
         self.proc = PROC(self._dispatch)
@@ -89,6 +94,20 @@ class NativeMenu:
         if not _subclass(self.hwnd, self.proc, 1, 0):
             raise c.WinError(c.get_last_error())
         return self
+
+    def fit_to_monitor(self, area):
+        # GLFW's frame estimate doesn't include our owner-drawn menu.
+        rect = wt.RECT()
+        if not _bounds(self.hwnd, c.byref(rect)):
+            return
+        x, y, width, height = area
+        w, h = rect.right - rect.left, rect.bottom - rect.top
+        if w <= width and h <= height:
+            return
+        w, h = min(width, w), min(height, h)
+        left = max(x, min(rect.left, x + width - w))
+        top = max(y, min(rect.top, y + height - h))
+        _place(self.hwnd, None, left, top, w, h, 0x14)  # NOZORDER | NOACTIVATE
 
     def __exit__(self, *exc):
         if self.alerts:
@@ -103,6 +122,9 @@ class NativeMenu:
 
     def _dispatch(self, hwnd, msg, wparam, lparam, *_):
         try:
+            if msg == WM_DPICHANGED:
+                # Rebuild after Windows has applied the destination monitor DPI.
+                self.dpi_changed = True
             if self.theme and msg in (WM_MEASUREITEM, WM_DRAWITEM) and not wparam and lparam:
                 if self.theme.handle(msg, lparam):
                     return 1
@@ -147,7 +169,7 @@ class NativeMenu:
                     log.warning("Windows could not display the Messages alert")
         model = self.session.menus if active else MenuBar()
         color = color or (self.theme.color if self.theme else None)
-        if (epoch == self.epoch and active == self.active and model == self.model
+        if (not self.dpi_changed and epoch == self.epoch and active == self.active and model == self.model
                 and color == (self.theme.color if self.theme else None)):
             self.model = model
             return
@@ -216,4 +238,5 @@ class NativeMenu:
         self.handle, self.epoch, self.model = menu, epoch, model
         self.commands, self.popups = commands, popups
         self.active = active
+        self.dpi_changed = False
         _redraw(self.hwnd)
